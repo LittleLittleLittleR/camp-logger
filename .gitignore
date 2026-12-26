@@ -1,9 +1,23 @@
 .env
+.env.*
+!.env.example
 credentials.json
 */credentials.json
 */**/credentials.json
 .vercel
 .env*.local
+service_account*.json
+service-account*.json
+client_secret*.json
+token.json
+*.p12
+*.pem
+*.key
+
+# Local files
+.venv/
+venv/
+*.db.bak
 
 # Python cache artifacts
 __pycache__/

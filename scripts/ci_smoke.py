@@ -49,6 +49,8 @@ def main() -> None:
 
     with ExitStack() as stack:
         stack.enter_context(patch("telegram.tele_main.DatabaseManager", _FakeDatabaseManager))
+        stack.enter_context(patch("telegram.tele_main.WEBHOOK_SECRET", "ci-only-value"))
+        client.headers["X-Admin-Secret"] = "ci-only-value"
 
         status_response = client.get("/sync/status")
         if status_response.status_code != 200:
