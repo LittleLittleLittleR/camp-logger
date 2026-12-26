@@ -1,3 +1,4 @@
+import hmac
 import os
 import logging
 from typing import Any, Optional
@@ -10,10 +11,10 @@ try:
 except Exception:
 	PIL_AVAILABLE = False
 from dotenv import load_dotenv
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 
 from database.SQLite.execute import DB_PATH, list_tables, read_table
-from database.database_main import DatabaseManager
+from database.database_main import DatabaseManager, SheetDataLossError
 from .model import TelegramCallbackQuery, TelegramUpdate
 
 load_dotenv()
@@ -40,6 +41,34 @@ app = FastAPI(
 	description="Webhook backend and utility API for Telegram bot integration.",
 	version="0.1.0",
 )
+
+
+def _require_admin(x_admin_secret: str | None = Header(default=None)) -> None:
+	"""Allow a request only if its X-Admin-Secret header matches TELEGRAM_WEBHOOK_SECRET."""
+	if not WEBHOOK_SECRET:
+		# Fail closed: a missing setting must not leave these routes open to everyone.
+		raise HTTPException(status_code=503, detail="TELEGRAM_WEBHOOK_SECRET is not configured")
+
+	if not hmac.compare_digest((x_admin_secret or "").encode(), WEBHOOK_SECRET.encode()):
+		raise HTTPException(status_code=403, detail="Missing or invalid X-Admin-Secret header")
+
+
+def _hide_secret(value: Any) -> Any:
+	"""Return a copy of value with the webhook secret masked, for responses and logs."""
+	if not WEBHOOK_SECRET:
+		return value
+	if isinstance(value, str):
+		return value.replace(WEBHOOK_SECRET, "***")
+	if isinstance(value, dict):
+		return {key: _hide_secret(item) for key, item in value.items()}
+	if isinstance(value, list):
+		return [_hide_secret(item) for item in value]
+	return value
+
+
+def _can_sync(chat_id: int) -> bool:
+	"""Only the owner's chat may sync, and only when the webhook secret proves Telegram sent the update."""
+	return bool(WEBHOOK_SECRET) and str(chat_id) == DEFAULT_CHAT_ID.strip()
 
 
 @app.on_event("startup")
@@ -73,11 +102,11 @@ async def _call_telegram_api(
 			response = await client.post(url, json=payload)
 
 	if response.status_code >= 400:
-		raise HTTPException(status_code=502, detail=f"Telegram {method} failed: {response.text}")
+		raise HTTPException(status_code=502, detail=_hide_secret(f"Telegram {method} failed: {response.text}"))
 
 	data = response.json()
 	if not data.get("ok", False):
-		raise HTTPException(status_code=502, detail=f"Telegram {method} not ok: {data}")
+		raise HTTPException(status_code=502, detail=_hide_secret(f"Telegram {method} not ok: {data}"))
 
 	return data
 
@@ -195,7 +224,7 @@ async def _sync_webhook_if_needed() -> None:
 		return
 
 	if current_webhook_url == target_webhook_url:
-		logger.info("Webhook already up-to-date: %s", target_webhook_url)
+		logger.info("Webhook already up-to-date: %s", _hide_secret(target_webhook_url))
 		return
 
 	payload: dict[str, Any] = {"url": target_webhook_url}
@@ -205,9 +234,9 @@ async def _sync_webhook_if_needed() -> None:
 	try:
 		data = await _call_telegram_api("setWebhook", payload=payload)
 		if data.get("ok", False):
-			logger.info("Webhook auto-sync completed: %s", target_webhook_url)
+			logger.info("Webhook auto-sync completed: %s", _hide_secret(target_webhook_url))
 		else:
-			logger.error("Webhook auto-sync not ok: %s", data)
+			logger.error("Webhook auto-sync not ok: %s", _hide_secret(data))
 	except HTTPException as exc:
 		logger.error("Webhook auto-sync setWebhook failed: %s", exc.detail)
 	except Exception:
@@ -245,7 +274,7 @@ async def _process_telegram_update(
 		message.text,
 	)
 
-	reply = _handle_text_command(message.text)
+	reply = _handle_text_command(message.text, message.chat.id)
 
 	await _send_bot_reply(message.chat.id, reply)
 	return {"ok": True, "handled": True}
@@ -319,7 +348,7 @@ def _help_text() -> str:
 		"Table Options:\n"
 		"/tables - Browse tables\n\n"
 		"Sync Options:\n"
-		"/sync/status - Check if data needs updating\n"
+		"/sync_status - Check if data needs updating\n"
 		"/sync - Update data (auto-sync from sheets or database)"
 	)
 
@@ -532,7 +561,7 @@ async def _send_bot_reply(chat_id: int, reply: Any) -> dict[str, Any]:
 	return await _send_telegram_message(chat_id=chat_id, text=str(reply))
 
 
-def _handle_text_command(text: str) -> Any:
+def _handle_text_command(text: str, chat_id: int) -> Any:
 	lowered = text.strip().lower()
 
 	if lowered.startswith("/start"):
@@ -552,7 +581,15 @@ def _handle_text_command(text: str) -> Any:
 		}
 
 	# Sync commands (Telegram)
-	if lowered.startswith("/sync/status"):
+	if lowered.startswith("/sync") and not _can_sync(chat_id):
+		return (
+			"Sync is only available in the owner's chat.\n"
+			f"To allow this chat, set TELEGRAM_DEFAULT_CHAT_ID to {chat_id} and make sure "
+			"TELEGRAM_WEBHOOK_SECRET is set."
+		)
+
+	# Telegram ends a tappable command at "/", so tapping "/sync/status" would send "/sync".
+	if lowered.startswith(("/sync_status", "/sync/status")):
 		try:
 			manager = DatabaseManager()
 			comparison = manager.compare_versions()
@@ -645,7 +682,7 @@ async def telegram_webhook_no_secret(
 	return await _process_telegram_update(update, x_telegram_bot_api_secret_token, None)
 
 
-@app.post("/telegram/send-test")
+@app.post("/telegram/send-test", dependencies=[Depends(_require_admin)])
 async def send_test_message(chat_id: int | None = None) -> dict[str, Any]:
 	target_chat_id = chat_id
 	if target_chat_id is None:
@@ -663,7 +700,7 @@ async def send_test_message(chat_id: int | None = None) -> dict[str, Any]:
 	return {"ok": True, "telegram": result}
 
 
-@app.post("/telegram/set-webhook")
+@app.post("/telegram/set-webhook", dependencies=[Depends(_require_admin)])
 async def set_webhook(public_base_url: str | None = None) -> dict[str, Any]:
 	base_url = _resolve_public_base_url(public_base_url)
 	webhook_url = _build_webhook_url(base_url)
@@ -673,14 +710,14 @@ async def set_webhook(public_base_url: str | None = None) -> dict[str, Any]:
 	if WEBHOOK_SECRET:
 		payload["secret_token"] = WEBHOOK_SECRET
 	data = await _call_telegram_api("setWebhook", payload=payload)
-	return {
+	return _hide_secret({
 		"ok": data.get("ok", False),
 		"webhook_url": webhook_url,
 		"telegram": data,
-	}
+	})
 
 
-@app.get("/telegram/webhook-info")
+@app.get("/telegram/webhook-info", dependencies=[Depends(_require_admin)])
 async def get_webhook_info(public_base_url: str | None = Query(default=None)) -> dict[str, Any]:
 	data = await _fetch_webhook_info()
 	result = data.get("result", {})
@@ -688,7 +725,7 @@ async def get_webhook_info(public_base_url: str | None = Query(default=None)) ->
 		expected_url = _build_webhook_url(_resolve_public_base_url(public_base_url))
 	except HTTPException:
 		expected_url = None
-	return {
+	return _hide_secret({
 		"ok": True,
 		"expected_webhook_url": expected_url,
 		"current_webhook_url": result.get("url"),
@@ -699,10 +736,10 @@ async def get_webhook_info(public_base_url: str | None = Query(default=None)) ->
 		"max_connections": result.get("max_connections"),
 		"allowed_updates": result.get("allowed_updates"),
 		"telegram": data,
-	}
+	})
 
 
-@app.post("/telegram/delete-webhook")
+@app.post("/telegram/delete-webhook", dependencies=[Depends(_require_admin)])
 async def delete_webhook(drop_pending_updates: bool = False) -> dict[str, Any]:
 	payload = {"drop_pending_updates": drop_pending_updates}
 	data = await _call_telegram_api("deleteWebhook", payload=payload)
@@ -713,7 +750,7 @@ async def delete_webhook(drop_pending_updates: bool = False) -> dict[str, Any]:
 	}
 
 
-@app.get("/sync/status")
+@app.get("/sync/status", dependencies=[Depends(_require_admin)])
 def sync_status() -> dict[str, Any]:
 	"""Check the sync status between Google Sheets and the SQLite database without making changes."""
 	try:
@@ -728,7 +765,7 @@ def sync_status() -> dict[str, Any]:
 		raise HTTPException(status_code=500, detail=f"Sync status check failed: {str(exc)}") from exc
 
 
-@app.post("/sync")
+@app.post("/sync", dependencies=[Depends(_require_admin)])
 def sync_databases(action: str = "auto") -> dict[str, Any]:
 	"""
 	Sync Google Sheets and SQLite database.
@@ -776,6 +813,8 @@ def sync_databases(action: str = "auto") -> dict[str, Any]:
 
 	except HTTPException:
 		raise
+	except SheetDataLossError as exc:
+		raise HTTPException(status_code=409, detail=str(exc)) from exc
 	except Exception as exc:
 		logger.exception("Sync operation failed with action=%s", action)
 		raise HTTPException(status_code=500, detail=f"Sync failed: {str(exc)}") from exc

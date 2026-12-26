@@ -1,5 +1,6 @@
 import os
 import shutil
+from collections import Counter
 from pathlib import Path
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
@@ -57,6 +58,50 @@ def _classify_edit_source(last_modified, python_last_write):
     return 'external'
   return 'internal_sync'
 
+
+class SheetDataLossError(RuntimeError):
+  """Raised when an export would erase data that exists only in Google Sheets."""
+
+
+def _row_keys(columns, rows, by_id):
+  """Count rows by id (or by full content if by_id is False or the id is blank), ignoring blank rows."""
+  keys = Counter()
+  for row in rows:
+    record = {
+      column: str(value)
+      for column, value in zip(columns, row)
+      if value is not None and str(value) != ''
+    }
+    if record:
+      row_id = record.get('id') if by_id else None
+      keys[row_id or tuple(sorted(record.items()))] += 1
+  return keys
+
+
+def _describe_sheet_data_loss(sheet_columns, sheet_rows, db_columns, db_rows, allow_updates):
+  """
+  Describe what overwriting a sheet tab with a database table would erase, or return None.
+
+  With allow_updates, a row with the same id in both places may change. Without it, any changed row counts.
+  """
+  lost_columns = []
+  for index, column in enumerate(sheet_columns):
+    if not any(row[index] for row in sheet_rows):
+      continue
+    if not column:
+      lost_columns.append('(no header, add one first)')
+    elif column in sheet_columns[:index]:
+      lost_columns.append(f'{column} (repeated header, rename it first)')
+    elif column not in db_columns:
+      lost_columns.append(column)
+  if lost_columns:
+    return 'column(s) ' + ', '.join(lost_columns)
+
+  sheet_keys = _row_keys(sheet_columns, sheet_rows, by_id=allow_updates)
+  lost_rows = sum((sheet_keys - _row_keys(db_columns, db_rows, by_id=allow_updates)).values())
+  return f'{lost_rows} row(s)' if lost_rows else None
+
+
 class DatabaseManager:
   def __init__(self):
     self.sheet_id = _clean_env(os.getenv("SHEET_ID"))
@@ -71,10 +116,17 @@ class DatabaseManager:
     """Read every worksheet tab as a table-like dataset."""
     return self.google_sheets.read_all_sheets()
   
-  def write_to_sheet(self):
-    """Export every SQLite table to its own worksheet tab and overwrite all data."""
+  def write_to_sheet(self, allow_updates=True):
+    """
+    Export every SQLite table to its own worksheet tab, unless that would erase sheet-only data.
+
+    With allow_updates=False, also refuse to change any row that is already in the sheet.
+    """
     if not self.database_path.exists():
       raise FileNotFoundError(f"SQLite database not found: {self.database_path}")
+
+    # Check every tab before writing any, so a refused export leaves the sheet untouched.
+    self._check_no_sheet_data_loss(allow_updates)
 
     exported_tables = []
 
@@ -95,6 +147,28 @@ class DatabaseManager:
     self.google_sheets.set_sync_meta('sheets_python_last_write_ts', self.google_sheets.get_last_modified_timestamp())
 
     return exported_tables
+
+  def _check_no_sheet_data_loss(self, allow_updates):
+    """Raise SheetDataLossError if a tab holds data that the export would erase."""
+    table_names = set(list_tables())
+    problems = []
+
+    for sheet in self.google_sheets.read_all_sheets():
+      name = sheet['sheetName']
+      if name not in table_names:
+        continue  # Exports never touch tabs without a matching table.
+
+      loss = _describe_sheet_data_loss(sheet['columns'], sheet['rows'], *read_table(name), allow_updates)
+      if loss:
+        problems.append(f'{name}: {loss}')
+
+    if problems:
+      raise SheetDataLossError(
+        'Export stopped, nothing was changed. It would erase data in the sheet ('
+        + '; '.join(problems)
+        + '). To keep the sheet, sync with sheets_to_db. To replace edited rows with the database, '
+        'sync with db_to_sheets. To drop rows or columns, delete them from the sheet first.'
+      )
 
   def write_to_database(self):
     """Import every Google Sheets tab into SQLite, replacing each table entirely."""
@@ -221,7 +295,8 @@ class DatabaseManager:
 
     if verdict == 'sqlite_overrides_sheets':
       comparison['action'] = 'write_to_sheet'
-      comparison['sync_result'] = self.write_to_sheet()
+      # A fresh deployment's file time looks like a new edit, so never change existing sheet rows here.
+      comparison['sync_result'] = self.write_to_sheet(allow_updates=False)
       return comparison
 
     comparison['action'] = 'none'
