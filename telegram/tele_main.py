@@ -17,7 +17,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query
 
 from sheets.camp_data import CampData, SheetUnavailableError, load_camp_data
 from .camp_answers import answer_day, answer_event, shorten
-from .model import TelegramCallbackQuery, TelegramUpdate
+from .model import TelegramCallbackQuery, TelegramMessage, TelegramUpdate
 
 load_dotenv()
 logger = logging.getLogger("telegram.webhook")
@@ -26,7 +26,8 @@ TELEGRAM_TIMEOUT_SECONDS = 15.0
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "")
-DEFAULT_CHAT_ID = os.getenv("TELEGRAM_DEFAULT_CHAT_ID", "")
+# The one chat that the bot answers. While it is empty, the bot only tells each chat its ID.
+GROUP_CHAT_ID = os.getenv("TELEGRAM_GROUP_CHAT_ID", "").strip(" \n\"'")
 PUBLIC_BASE_URL = os.getenv("TELEGRAM_PUBLIC_BASE_URL", "")
 VERCEL_PROJECT_PRODUCTION_URL = os.getenv("VERCEL_PROJECT_PRODUCTION_URL", "")
 VERCEL_URL = os.getenv("VERCEL_URL", "")
@@ -251,6 +252,18 @@ async def _process_telegram_update(
 	if WEBHOOK_SECRET and x_telegram_bot_api_secret_token != WEBHOOK_SECRET:
 		raise HTTPException(status_code=403, detail="Invalid Telegram secret header")
 
+	if not GROUP_CHAT_ID:
+		return await _reply_with_chat_id(update.message)
+
+	message = update.callback_query.message if update.callback_query else update.message
+	if not message or str(message.chat.id) != GROUP_CHAT_ID:
+		logger.info("Webhook update ignored: update_id=%s reason=not-the-allowed-group", update.update_id)
+		return {"ok": True, "handled": False, "reason": "Chat is not allowed"}
+
+	if message.migrate_to_chat_id:
+		await _send_telegram_message(message.migrate_to_chat_id, _setup_text(message.migrate_to_chat_id))
+		return {"ok": True, "handled": True}
+
 	if update.callback_query:
 		logger.info(
 			"Webhook callback received: update_id=%s data=%s",
@@ -259,10 +272,9 @@ async def _process_telegram_update(
 		)
 		return await _handle_callback_query(update.callback_query)
 
-	message = update.message
-	if not message or not message.text:
-		logger.info("Webhook update ignored: update_id=%s reason=no-text", update.update_id)
-		return {"ok": True, "handled": False, "reason": "No text message"}
+	if not (message.text or "").startswith("/"):
+		logger.info("Webhook update ignored: update_id=%s reason=no-command", update.update_id)
+		return {"ok": True, "handled": False, "reason": "No command"}
 
 	logger.info(
 		"Webhook update received: update_id=%s chat_id=%s text=%s",
@@ -275,6 +287,15 @@ async def _process_telegram_update(
 	reply = await asyncio.to_thread(_handle_text_command, message.text)
 
 	await _send_bot_reply(message.chat.id, reply)
+	return {"ok": True, "handled": True}
+
+
+async def _reply_with_chat_id(message: TelegramMessage | None) -> dict[str, Any]:
+	"""Before a group is chosen, answer commands with only the chat's ID and no camp data."""
+	if not message or not (message.text or "").startswith("/"):
+		return {"ok": True, "handled": False, "reason": "No command"}
+
+	await _send_telegram_message(message.chat.id, _setup_text(message.chat.id))
 	return {"ok": True, "handled": True}
 
 
@@ -316,6 +337,13 @@ async def _handle_callback_query(callback_query: TelegramCallbackQuery) -> dict[
 		return {"ok": True, "handled": True}
 
 	return {"ok": True, "handled": False, "reason": "Unsupported callback data"}
+
+
+def _setup_text(chat_id: int) -> str:
+	return (
+		f"This chat's ID is {chat_id}.\n"
+		"To let the bot answer here, set TELEGRAM_GROUP_CHAT_ID to this ID and redeploy."
+	)
 
 
 def _help_text() -> str:
@@ -609,15 +637,15 @@ async def telegram_webhook_no_secret(
 async def send_test_message(chat_id: int | None = None) -> dict[str, Any]:
 	target_chat_id = chat_id
 	if target_chat_id is None:
-		if not DEFAULT_CHAT_ID:
+		if not GROUP_CHAT_ID:
 			raise HTTPException(
 				status_code=400,
-				detail="chat_id is required when TELEGRAM_DEFAULT_CHAT_ID is not configured",
+				detail="chat_id is required when TELEGRAM_GROUP_CHAT_ID is not configured",
 			)
 		try:
-			target_chat_id = int(DEFAULT_CHAT_ID)
+			target_chat_id = int(GROUP_CHAT_ID)
 		except ValueError as exc:
-			raise HTTPException(status_code=500, detail="TELEGRAM_DEFAULT_CHAT_ID must be an integer") from exc
+			raise HTTPException(status_code=500, detail="TELEGRAM_GROUP_CHAT_ID must be an integer") from exc
 
 	result = await _send_telegram_message(target_chat_id, "Test message from FastAPI backend.")
 	return {"ok": True, "telegram": result}

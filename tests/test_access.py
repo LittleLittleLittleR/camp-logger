@@ -11,7 +11,9 @@ from sheets import camp_data
 from telegram import tele_main
 
 SECRET = "test-secret"
-CHAT = 42
+CHAT = -42
+# The same number without the minus sign, which must count as a different chat.
+OTHER_CHAT = 42
 REAL_CALL_TELEGRAM_API = tele_main._call_telegram_api
 ADMIN_ROUTES = [
 	("POST", "/telegram/send-test"),
@@ -36,7 +38,7 @@ class AppTestCase(unittest.TestCase):
 			(camp_data, "_cached", None),
 			(camp_data, "_next_load", 0.0),
 			(tele_main, "WEBHOOK_SECRET", SECRET),
-			(tele_main, "DEFAULT_CHAT_ID", str(CHAT)),
+			(tele_main, "GROUP_CHAT_ID", str(CHAT)),
 			(tele_main, "BOT_TOKEN", "test-token"),
 			(tele_main, "PUBLIC_BASE_URL", "https://app.example"),
 			(tele_main, "_call_telegram_api", self.telegram),
@@ -57,9 +59,9 @@ class AppTestCase(unittest.TestCase):
 		)
 		self.assertEqual(response.status_code, 200)
 
-	def ask(self, text):
+	def ask(self, text, chat=CHAT):
 		"""Send a bot command and return the text of the bot's reply."""
-		self.send_update(message={"text": text, "chat": {"id": CHAT}})
+		self.send_update(message={"text": text, "chat": {"id": chat}})
 		return self.telegram.call_args.kwargs["payload"]["text"]
 
 
@@ -97,6 +99,39 @@ class AccessTests(AppTestCase):
 		)
 		self.assertEqual(response.status_code, 403)
 		self.telegram.assert_not_called()
+
+	def test_other_chats_get_no_reply(self):
+		for text in ("/start", "/help", "/day 1", "/tables"):
+			self.send_update(message={"text": text, "chat": {"id": OTHER_CHAT}})
+		self.send_update(callback_query={
+			"id": "1", "data": "table:get:events", "message": {"message_id": 5, "chat": {"id": OTHER_CHAT}},
+		})
+		self.send_update(callback_query={"id": "1", "data": "table:get:events"})
+		self.send_update(message={"chat": {"id": OTHER_CHAT}, "migrate_to_chat_id": -100})
+		self.telegram.assert_not_called()
+		self.sheet.assert_not_called()
+
+	def test_normal_messages_in_the_group_get_no_reply(self):
+		self.send_update(message={"text": "Where is the rope?", "chat": {"id": CHAT}})
+		self.telegram.assert_not_called()
+
+	def test_without_a_group_the_bot_only_tells_each_chat_its_id(self):
+		with patch.object(tele_main, "GROUP_CHAT_ID", ""):
+			for text in ("/start", "/day 1", "/tables"):
+				self.assertIn("This chat's ID is 42.", self.ask(text, OTHER_CHAT))
+			self.telegram.reset_mock()
+			self.send_update(message={"text": "hello", "chat": {"id": OTHER_CHAT}})
+			self.send_update(callback_query={
+				"id": "1", "data": "table:get:events", "message": {"message_id": 5, "chat": {"id": OTHER_CHAT}},
+			})
+			self.telegram.assert_not_called()
+		self.sheet.assert_not_called()
+
+	def test_new_id_is_posted_when_the_group_becomes_a_supergroup(self):
+		self.send_update(message={"chat": {"id": CHAT}, "migrate_to_chat_id": -100123})
+		payload = self.telegram.call_args.kwargs["payload"]
+		self.assertEqual(payload["chat_id"], -100123)
+		self.assertIn("This chat's ID is -100123.", payload["text"])
 
 	def test_sync_no_longer_exists(self):
 		self.assertEqual(self.client.post("/sync", headers=self.admin).status_code, 404)

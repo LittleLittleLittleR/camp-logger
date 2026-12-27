@@ -25,7 +25,7 @@ Each table is a tab, with these column names in the first row. The bot ignores e
 | `facilities` | id, location_id, type, gender, count, notes |
 | `categories` | id, name |
 
-An allocation says which item an event needs, using the ids from those two tabs. Anyone who can use the bot can see all columns in these tabs through `/tables`, so keep private details in another tab.
+An allocation says which item an event needs, using the ids from those two tabs. Everyone in the bot's group can see all columns in these tabs through `/tables`, so keep private details in another tab.
 
 ## Settings
 
@@ -36,10 +36,22 @@ Set these as environment variables, or in a `.env` file on your own computer. Ne
 | `SHEET_ID` | The part of the sheet's link between `/d/` and `/edit` |
 | `GOOGLE_PROJECT_ID`, `GOOGLE_PRIVATE_KEY_ID`, `GOOGLE_PRIVATE_KEY`, `GOOGLE_CLIENT_EMAIL`, `GOOGLE_CLIENT_ID` | The Google service account. Share the sheet with its email address as a Viewer. |
 | `TELEGRAM_BOT_TOKEN` | The bot's token from BotFather |
+| `TELEGRAM_GROUP_CHAT_ID` | The ID of the one group that the bot answers (see below) |
 | `TELEGRAM_WEBHOOK_SECRET` | Proves that updates come from Telegram, and protects the bot setup routes |
 | `TELEGRAM_PUBLIC_BASE_URL` | Optional. The app's public address, if it is not the Vercel one |
 | `TELEGRAM_AUTO_SET_WEBHOOK` | Optional. Set to `false` when running on your own computer, so the live bot stays connected to Vercel |
-| `TELEGRAM_DEFAULT_CHAT_ID` | Optional. The chat that gets the message from the `/telegram/send-test` route |
+
+## Choose the bot's group
+
+The bot answers one Telegram group and ignores every other chat, including private ones. On Vercel, change settings under Settings > Environment Variables, then redeploy from the Deployments page. To choose the group:
+
+1. Remove `TELEGRAM_GROUP_CHAT_ID` if it is set, and redeploy. The bot now shows no camp data to anyone.
+2. Add the bot to the group and send `/start@` followed by the bot's username. It replies with the group's ID, usually a negative number.
+3. Set `TELEGRAM_GROUP_CHAT_ID` to that ID, including the minus sign, and redeploy.
+
+If the bot stays silent in the group, check the ID, including the minus sign.
+
+Telegram gives a group a new ID when it upgrades it to a supergroup. The bot then posts the new ID in the group, for step 3.
 
 ## Run and test
 
