@@ -9,6 +9,8 @@ class TelegramMessage(BaseModel):
 	message_id: int | None = None
 	text: str | None = None
 	chat: TelegramChat
+	# Set when Telegram upgrades a group to a supergroup, which gives it a new ID.
+	migrate_to_chat_id: int | None = None
 
 
 class TelegramCallbackQuery(BaseModel):
