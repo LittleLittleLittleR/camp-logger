@@ -36,7 +36,7 @@ jobs:
         run: pip check
 
       - name: Static compile check
-        run: python -m compileall -q api telegram database
+        run: python -m compileall -q api telegram sheets
 
       - name: App smoke check
         run: python scripts/ci_smoke.py
