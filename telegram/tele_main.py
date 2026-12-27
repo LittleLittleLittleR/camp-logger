@@ -1,6 +1,8 @@
+import asyncio
 import hmac
 import os
 import logging
+import struct
 from typing import Any, Optional
 
 import httpx
@@ -13,8 +15,8 @@ except Exception:
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 
-from database.SQLite.execute import DB_PATH, list_tables, read_table
-from database.database_main import DatabaseManager, SheetDataLossError
+from sheets.camp_data import CampData, SheetUnavailableError, load_camp_data
+from .camp_answers import answer_day, answer_event, shorten
 from .model import TelegramCallbackQuery, TelegramUpdate
 
 load_dotenv()
@@ -64,11 +66,6 @@ def _hide_secret(value: Any) -> Any:
 	if isinstance(value, list):
 		return [_hide_secret(item) for item in value]
 	return value
-
-
-def _can_sync(chat_id: int) -> bool:
-	"""Only the owner's chat may sync, and only when the webhook secret proves Telegram sent the update."""
-	return bool(WEBHOOK_SECRET) and str(chat_id) == DEFAULT_CHAT_ID.strip()
 
 
 @app.on_event("startup")
@@ -274,45 +271,36 @@ async def _process_telegram_update(
 		message.text,
 	)
 
-	reply = _handle_text_command(message.text, message.chat.id)
+	# Loading the sheet can take seconds, so do it in a thread that does not hold up other requests.
+	reply = await asyncio.to_thread(_handle_text_command, message.text)
 
 	await _send_bot_reply(message.chat.id, reply)
 	return {"ok": True, "handled": True}
 
 
 async def _handle_callback_query(callback_query: TelegramCallbackQuery) -> dict[str, Any]:
-	data = callback_query.data or ""
+	action = callback_query.data or ""
 	message = callback_query.message
-
-	if data == "tables:back":
-		table_names = list_tables()
-		if not message:
-			await _answer_callback_query(callback_query.id)
-			return {"ok": True, "handled": True}
-
-		if not table_names:
-			await _edit_telegram_message(message.chat.id, message.message_id, "No tables found.")
-			await _answer_callback_query(callback_query.id)
-			return {"ok": True, "handled": True}
-
-		await _edit_telegram_message(
-			message.chat.id,
-			message.message_id,
-			"Choose a table:",
-			_table_list_keyboard(table_names),
-		)
-		await _answer_callback_query(callback_query.id)
+	# Acknowledge the button first, because Telegram rejects late answers and loading the sheet can be slow.
+	await _answer_callback_query(callback_query.id)
+	if not message:
 		return {"ok": True, "handled": True}
 
-	if data.startswith("table:select:"):
-		table_name = data[len("table:select:") :]
-		if not message:
-			await _answer_callback_query(callback_query.id)
-			return {"ok": True, "handled": True}
+	try:
+		data = await asyncio.to_thread(load_camp_data)
+	except SheetUnavailableError as exc:
+		await _send_telegram_message(message.chat.id, str(exc))
+		return {"ok": True, "handled": True}
 
-		if table_name not in list_tables():
+	if action == "tables:back":
+		text, keyboard = _table_list(data)
+		await _edit_telegram_message(message.chat.id, message.message_id, text, keyboard)
+		return {"ok": True, "handled": True}
+
+	if action.startswith("table:select:"):
+		table_name = action[len("table:select:") :]
+		if table_name not in data.tables:
 			await _edit_telegram_message(message.chat.id, message.message_id, f"Table '{table_name}' does not exist.")
-			await _answer_callback_query(callback_query.id, text="Table not found", show_alert=True)
 			return {"ok": True, "handled": True}
 
 		await _edit_telegram_message(
@@ -321,21 +309,12 @@ async def _handle_callback_query(callback_query: TelegramCallbackQuery) -> dict[
 			f"Table selected: {table_name}\nChoose an action:",
 			_table_action_keyboard(table_name),
 		)
-		await _answer_callback_query(callback_query.id)
 		return {"ok": True, "handled": True}
 
-	if data.startswith("table:get:"):
-		table_name = data[len("table:get:") :]
-		reply = _table_contents_reply(table_name)
-		if message:
-			await _answer_callback_query(callback_query.id)
-			await _send_bot_reply(message.chat.id, reply)
-			return {"ok": True, "handled": True}
-
-		await _answer_callback_query(callback_query.id)
+	if action.startswith("table:get:"):
+		await _send_bot_reply(message.chat.id, _table_contents_reply(action[len("table:get:") :], data))
 		return {"ok": True, "handled": True}
 
-	await _answer_callback_query(callback_query.id)
 	return {"ok": True, "handled": False, "reason": "Unsupported callback data"}
 
 
@@ -345,31 +324,12 @@ def _help_text() -> str:
 		"Commands:\n"
 		"/start - Welcome message\n"
 		"/help - Show this help menu\n\n"
+		"Camp Questions:\n"
+		"/day - Events on a day, for example /day 1\n"
+		"/event - Time, place and items of an event, for example /event Campfire\n\n"
 		"Table Options:\n"
-		"/tables - Browse tables\n\n"
-		"Sync Options:\n"
-		"/sync_status - Check if data needs updating\n"
-		"/sync - Update data (auto-sync from sheets or database)"
+		"/tables - Browse tables"
 	)
-
-
-def _table_preview(table_name: str, limit: int = 5) -> str:
-	if table_name not in list_tables():
-		return f"Table '{table_name}' does not exist."
-
-	columns, rows = read_table(table_name)
-	if not rows:
-		return f"Table '{table_name}' exists but has no rows."
-
-	# By default show a short text preview; full data can be fetched via the API.
-	shown_rows = rows[:limit]
-	lines: list[str] = [f"Preview of {table_name} (max {limit} rows):"]
-	lines.append(", ".join(columns))
-
-	for row in shown_rows:
-		lines.append(", ".join(str(value) for value in row))
-
-	return "\n".join(lines)
 
 
 def _render_table_image(columns: list[str], rows: list[tuple]) -> bytes:
@@ -482,26 +442,43 @@ def _render_table_image(columns: list[str], rows: list[tuple]) -> bytes:
 	return buf.read()
 
 
+def _fits_photo_limits(image_bytes: bytes) -> bool:
+	"""Check Telegram's sendPhoto limits: width + height up to 10,000 and a side ratio up to 20."""
+	# A PNG file stores its width and height in bytes 16 to 24.
+	width, height = struct.unpack(">II", image_bytes[16:24])
+	return width + height <= 10_000 and max(width, height) <= 20 * min(width, height)
+
+
 async def _send_telegram_photo(chat_id: int, image_bytes: bytes, filename: str = "table.png", caption: str | None = None) -> dict[str, Any]:
-	url = _build_telegram_api_url("sendPhoto")
+	# Telegram refuses very large or very narrow photos, but accepts the same image as a file.
+	kind = "photo" if _fits_photo_limits(image_bytes) else "document"
+	method = f"send{kind.capitalize()}"
+	url = _build_telegram_api_url(method)
 
 	data = {"chat_id": str(chat_id)}
 	if caption:
 		data["caption"] = caption
 
-	files = {"photo": (filename, image_bytes, "image/png")}
+	files = {kind: (filename, image_bytes, "image/png")}
 
 	async with httpx.AsyncClient(timeout=TELEGRAM_TIMEOUT_SECONDS) as client:
 		response = await client.post(url, data=data, files=files)
 
 	if response.status_code >= 400:
-		raise HTTPException(status_code=502, detail=f"Telegram sendPhoto failed: {response.text}")
+		raise HTTPException(status_code=502, detail=f"Telegram {method} failed: {response.text}")
 
 	data = response.json()
 	if not data.get("ok", False):
-		raise HTTPException(status_code=502, detail=f"Telegram sendPhoto not ok: {data}")
+		raise HTTPException(status_code=502, detail=f"Telegram {method} not ok: {data}")
 
 	return data
+
+
+def _table_list(data: CampData) -> tuple[str, dict[str, Any] | None]:
+	"""Return the message text and buttons for choosing a table."""
+	if not data.tables:
+		return "The Google Sheet has no camp tables yet.", None
+	return _with_freshness_note("Choose a table:", data.is_current), _table_list_keyboard(list(data.tables))
 
 
 def _table_list_keyboard(table_names: list[str]) -> dict[str, Any]:
@@ -522,13 +499,13 @@ def _table_action_keyboard(table_name: str) -> dict[str, Any]:
 	}
 
 
-def _table_contents_reply(table_name: str) -> Any:
-	if table_name not in list_tables():
+def _table_contents_reply(table_name: str, data: CampData) -> Any:
+	if table_name not in data.tables:
 		return f"Table '{table_name}' does not exist."
 
-	columns, rows = read_table(table_name)
+	columns, rows = data.tables[table_name]
 	if not rows:
-		return f"Table '{table_name}' exists but has no rows."
+		return _with_freshness_note(f"Table '{table_name}' exists but has no rows.", data.is_current)
 
 	# Render image and instruct caller to send a photo to Telegram.
 	# Cap rows for image rendering to avoid extremely large images.
@@ -541,8 +518,27 @@ def _table_contents_reply(table_name: str) -> Any:
 		logger.exception("Image rendering failed for table %s: %s", table_name, exc)
 		return f"{table_name} ({len(rows)} rows) — unable to render image: {exc}"
 
-	caption = f"{table_name} ({len(rows)} rows)"
+	caption = _with_freshness_note(f"{table_name} ({len(rows)} rows)", data.is_current)
 	return {"photo": img_bytes, "caption": caption}
+
+
+def _with_freshness_note(text: str, is_current: bool) -> str:
+	"""Warn the reader when the Google Sheet could not be loaded."""
+	if is_current:
+		return text
+	return f"Could not load the Google Sheet, so this may be out of date.\n\n{text}"
+
+
+def _camp_question_reply(text: str) -> str | None:
+	"""Answer /day and /event, or return None if the text is another command."""
+	command, *rest = text.split(maxsplit=1) or [""]
+	# In group chats Telegram sends "/day@botname".
+	answer = {"/day": answer_day, "/event": answer_event}.get(command.split("@")[0].lower())
+	if answer is None:
+		return None
+
+	data = load_camp_data()
+	return shorten(_with_freshness_note(answer(data, rest[0].strip() if rest else ""), data.is_current))
 
 
 async def _send_bot_reply(chat_id: int, reply: Any) -> dict[str, Any]:
@@ -561,7 +557,7 @@ async def _send_bot_reply(chat_id: int, reply: Any) -> dict[str, Any]:
 	return await _send_telegram_message(chat_id=chat_id, text=str(reply))
 
 
-def _handle_text_command(text: str, chat_id: int) -> Any:
+def _handle_text_command(text: str) -> Any:
 	lowered = text.strip().lower()
 
 	if lowered.startswith("/start"):
@@ -570,80 +566,16 @@ def _handle_text_command(text: str, chat_id: int) -> Any:
 	if lowered.startswith("/help"):
 		return _help_text()
 
-	if lowered.startswith("/tables"):
-		tables = list_tables()
-		if not tables:
-			return "No tables found."
+	try:
+		if lowered.startswith("/tables"):
+			table_list, keyboard = _table_list(load_camp_data())
+			return {"text": table_list, "reply_markup": keyboard}
 
-		return {
-			"text": "Choose a table:",
-			"reply_markup": _table_list_keyboard(tables),
-		}
+		camp_answer = _camp_question_reply(text)
+	except SheetUnavailableError as exc:
+		return str(exc)
 
-	# Sync commands (Telegram)
-	if lowered.startswith("/sync") and not _can_sync(chat_id):
-		return (
-			"Sync is only available in the owner's chat.\n"
-			f"To allow this chat, set TELEGRAM_DEFAULT_CHAT_ID to {chat_id} and make sure "
-			"TELEGRAM_WEBHOOK_SECRET is set."
-		)
-
-	# Telegram ends a tappable command at "/", so tapping "/sync/status" would send "/sync".
-	if lowered.startswith(("/sync_status", "/sync/status")):
-		try:
-			manager = DatabaseManager()
-			comparison = manager.compare_versions()
-			verdict = comparison.get("verdict")
-			se = comparison.get("sheets_external_last_edit_ts")
-			db = comparison.get("sqlite_external_last_edit_ts")
-			sheets_source = comparison.get("sheets_edit_source")
-			sqlite_source = comparison.get("sqlite_edit_source")
-			sheets_write = comparison.get("sheets_python_last_write_ts")
-			sqlite_write = comparison.get("sqlite_python_last_write_ts")
-			return (
-				"Sync status:\n"
-				f"Verdict: {verdict}\n"
-				f"Sheets source: {sheets_source}\n"
-				f"SQLite source: {sqlite_source}\n"
-				f"Sheets last sync write: {sheets_write}\n"
-				f"SQLite last sync write: {sqlite_write}\n"
-				f"Sheets external edit: {se}\n"
-				f"SQLite external edit: {db}\n"
-			)
-		except Exception as exc:
-			logger.exception("Failed to get sync status via Telegram command")
-			return f"Sync status failed: {str(exc)}"
-
-	if lowered.startswith("/sync"):
-		# Allow optional action after command: /sync sheets_to_db or /sync db_to_sheets
-		parts = text.strip().split()
-		action = "auto"
-		if len(parts) > 1:
-			action = parts[1].strip().lower()
-
-		try:
-			manager = DatabaseManager()
-			if action == "auto":
-				result = manager.compare_and_sync()
-				return (
-					"Sync completed:\n"
-					f"Action: {result.get('action')}\n"
-					f"Verdict: {result.get('verdict')}\n"
-					f"Synced items: {len(result.get('sync_result', []))}\n"
-				)
-			elif action == "sheets_to_db":
-				res = manager.write_to_database()
-				return f"Import completed. Tables updated: {len(res)}"
-			elif action == "db_to_sheets":
-				res = manager.write_to_sheet()
-				return f"Export completed. Sheets updated: {len(res)}"
-			else:
-				return "Invalid sync action. Use: /sync, /sync sheets_to_db, /sync db_to_sheets"
-		except Exception as exc:
-			logger.exception("Sync operation failed via Telegram command: %s", action)
-			return f"Sync failed: {str(exc)}"
-
-	return "Unknown command. Use /help."
+	return camp_answer or "Unknown command. Use /help."
 
 
 @app.get("/")
@@ -653,16 +585,7 @@ def root() -> dict[str, str]:
 
 @app.get("/health")
 def health() -> dict[str, str]:
-	db_exists = DB_PATH.exists()
-	return {
-		"status": "ok",
-		"database": "ready" if db_exists else "missing",
-	}
-
-
-@app.get("/api/tables")
-def get_tables() -> dict[str, list[str]]:
-	return {"tables": list_tables()}
+	return {"status": "ok"}
 
 
 @app.post("/telegram/webhook/{secret}")
@@ -748,76 +671,6 @@ async def delete_webhook(drop_pending_updates: bool = False) -> dict[str, Any]:
 		"ok": True,
 		"telegram": data,
 	}
-
-
-@app.get("/sync/status", dependencies=[Depends(_require_admin)])
-def sync_status() -> dict[str, Any]:
-	"""Check the sync status between Google Sheets and the SQLite database without making changes."""
-	try:
-		manager = DatabaseManager()
-		comparison = manager.compare_versions()
-		return {
-			"ok": True,
-			"status": comparison,
-		}
-	except Exception as exc:
-		logger.exception("Failed to get sync status")
-		raise HTTPException(status_code=500, detail=f"Sync status check failed: {str(exc)}") from exc
-
-
-@app.post("/sync", dependencies=[Depends(_require_admin)])
-def sync_databases(action: str = "auto") -> dict[str, Any]:
-	"""
-	Sync Google Sheets and SQLite database.
-	
-	Parameters:
-	  action: "auto" (default) - compare versions and sync automatically based on external edits
-	          "sheets_to_db" - force import all sheets into database
-	          "db_to_sheets" - force export all database tables to sheets
-	"""
-	try:
-		manager = DatabaseManager()
-
-		if action == "auto":
-			result = manager.compare_and_sync()
-			return {
-				"ok": True,
-				"action": result.get("action"),
-				"verdict": result.get("verdict"),
-				"sync_result": result.get("sync_result"),
-				"sheets_external_last_edit_ts": result.get("sheets_external_last_edit_ts"),
-				"sqlite_external_last_edit_ts": result.get("sqlite_external_last_edit_ts"),
-			}
-
-		elif action == "sheets_to_db":
-			result = manager.write_to_database()
-			return {
-				"ok": True,
-				"action": "sheets_to_db",
-				"sync_result": result,
-			}
-
-		elif action == "db_to_sheets":
-			result = manager.write_to_sheet()
-			return {
-				"ok": True,
-				"action": "db_to_sheets",
-				"sync_result": result,
-			}
-
-		else:
-			raise HTTPException(
-				status_code=400,
-				detail=f"Invalid action '{action}'. Must be one of: auto, sheets_to_db, db_to_sheets",
-			)
-
-	except HTTPException:
-		raise
-	except SheetDataLossError as exc:
-		raise HTTPException(status_code=409, detail=str(exc)) from exc
-	except Exception as exc:
-		logger.exception("Sync operation failed with action=%s", action)
-		raise HTTPException(status_code=500, detail=f"Sync failed: {str(exc)}") from exc
 
 
 if __name__ == "__main__":

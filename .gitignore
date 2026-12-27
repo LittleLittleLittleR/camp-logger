@@ -17,6 +17,7 @@ token.json
 # Local files
 .venv/
 venv/
+*.db
 *.db.bak
 
 # Python cache artifacts
