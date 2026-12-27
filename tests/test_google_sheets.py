@@ -32,12 +32,12 @@ class GoogleSheetsTests(unittest.TestCase):
 	def test_reads_only_camp_tabs(self):
 		private = worksheet("Budget", [["secret"]])
 		self.client.open_by_key.return_value.worksheets.return_value = [
-			worksheet("Events ", [["id"], ["1"]]),
-			worksheet("events", [["id"], ["an old copy"]]),
+			worksheet("Schedule ", [["id"], ["1"]]),
+			worksheet("schedule", [["id"], ["an old copy"]]),
 			worksheet("items", []),
 			private,
 		]
-		self.assertEqual(GoogleSheets("sheet-id").read_tabs(CAMP_TABS), {"events": (["id"], [["1"]]), "items": ([], [])})
+		self.assertEqual(GoogleSheets("sheet-id").read_tabs(CAMP_TABS), {"schedule": (["id"], [["1"]]), "items": ([], [])})
 		private.get_all_values.assert_not_called()
 
 

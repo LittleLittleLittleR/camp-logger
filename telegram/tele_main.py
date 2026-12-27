@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 
 from sheets.camp_data import CampData, SheetUnavailableError, load_camp_data
-from .camp_answers import answer_day, answer_event, shorten
+from .camp_answers import answer_day, answer_event, answer_item, answer_missing, shorten
 from .model import TelegramCallbackQuery, TelegramMessage, TelegramUpdate
 
 load_dotenv()
@@ -354,7 +354,9 @@ def _help_text() -> str:
 		"/help - Show this help menu\n\n"
 		"Camp Questions:\n"
 		"/day - Events on a day, for example /day 1\n"
-		"/event - Time, place and items of an event, for example /event Campfire\n\n"
+		"/event - Time, place and items of an activity or game, for example /event Dodge Ball\n"
+		"/item - Where an item comes from, its status and its uses, for example /item Rope\n"
+		"/missing - Items not obtained yet, by where to get them\n\n"
 		"Table Options:\n"
 		"/tables - Browse tables"
 	)
@@ -558,10 +560,11 @@ def _with_freshness_note(text: str, is_current: bool) -> str:
 
 
 def _camp_question_reply(text: str) -> str | None:
-	"""Answer /day and /event, or return None if the text is another command."""
+	"""Answer a camp question, or return None if the text is another command."""
 	command, *rest = text.split(maxsplit=1) or [""]
 	# In group chats Telegram sends "/day@botname".
-	answer = {"/day": answer_day, "/event": answer_event}.get(command.split("@")[0].lower())
+	answers = {"/day": answer_day, "/event": answer_event, "/item": answer_item, "/missing": answer_missing}
+	answer = answers.get(command.split("@")[0].lower())
 	if answer is None:
 		return None
 

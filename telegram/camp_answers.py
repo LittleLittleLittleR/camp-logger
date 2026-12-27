@@ -1,10 +1,11 @@
-"""Turns camp data into short text answers for the bot's /day and /event commands."""
+"""Turns camp data into short text answers for the bot's camp questions."""
 import math
 import re
 
 from sheets.camp_data import CampData
 
 TELEGRAM_TEXT_LIMIT = 4096
+OBTAINED_STATUSES = ("obtained", "returned")
 SHORTENED_NOTE = "\n(More results did not fit in this message.)"
 # Matches times such as 9, 9:00, 7.30am, 19:30:00, 1930 and 7:30 PM.
 TIME_PATTERN = re.compile(r"(\d{1,2})[:.]?(\d{2})?(?:[:.]\d{2})?\s*(am|pm|h|hrs?)?")
@@ -12,14 +13,14 @@ TIME_PATTERN = re.compile(r"(\d{1,2})[:.]?(\d{2})?(?:[:.]\d{2})?\s*(am|pm|h|hrs?
 
 def answer_day(data: CampData, day: str) -> str:
 	"""List the events on one day in time order, or the known days if none is given or found."""
-	events = data.records("events")
+	events = data.records("schedule")
 	days_by_key: dict[str, str] = {}
 	for event in events:
 		if event.get("day"):
 			days_by_key.setdefault(_day_key(event["day"]), event["day"])
 	days = list(days_by_key.values())
 	if not days:
-		return "The events table has no days filled in yet."
+		return "The Schedule tab has no days filled in yet."
 
 	known_days = "Days with events: " + ", ".join(days)
 	if not day:
@@ -29,34 +30,87 @@ def answer_day(data: CampData, day: str) -> str:
 	if not matches:
 		return f"No events found for '{day}'.\n{known_days}"
 
-	matches.sort(key=lambda event: _parse_time(event.get("start_time", "")))
-	places = _names_by_id(data, "locations")
+	matches.sort(key=lambda event: _parse_time(event.get("start", "")))
 	lines = [f"Events on {_day_label(matches[0]['day'])}:"]
 	for event in matches:
-		lines.append(f"\n{_time_range(event)}: {_name(event)}\nPlace: {_place(event, places)}")
+		lines.append(f"\n{_time_range(event)}: {event.get('activity') or '(no name)'}\nPlace: {_place(event)}")
+		if event.get("notes"):
+			lines.append(f"Notes: {event['notes']}")
 	return "\n".join(lines)
 
 
 def answer_event(data: CampData, name: str) -> str:
-	"""Show the time, place and needed items of the events that match a name."""
-	events = [event for event in data.records("events") if event.get("name")]
-	if not events:
-		return "The events table has no events yet."
+	"""Show the time, place and needed items of an activity, or of one game in it."""
+	rows = [row for row in data.records("schedule") + data.records("needs") if row.get("activity")]
+	names = [row["activity"] for row in rows] + [row["game"] for row in rows if row.get("game")]
+	if not names:
+		return "The Schedule and Needs tabs have no activities yet."
 	if not name:
-		return f"Which event? For example: /event {events[0]['name']}"
+		return f"Which event? For example: /event {names[0]}"
 
-	wanted = name.casefold()
-	matches = [event for event in events if event["name"].casefold() == wanted]
-	if not matches:
-		matches = [event for event in events if wanted in event["name"].casefold()]
-		names = list(dict.fromkeys(event["name"] for event in matches))
-		if len(names) > 1:
-			return f"Several events match '{name}':\n" + "\n".join(names)
+	matches = _find_names(names, name)
 	if not matches:
 		return f"No event found for '{name}'. Use /day to browse events by day."
+	if len(matches) > 1:
+		return f"Several events match '{name}':\n" + "\n".join(matches)
 
-	places = _names_by_id(data, "locations")
-	return "\n\n".join(_event_details(data, event, places) for event in matches)
+	wanted = _name_key(matches[0])
+	if any(_name_key(row["activity"]) == wanted for row in rows):
+		return _event_details(data, matches[0], matches[0], "")
+	activities = {_name_key(row["activity"]): row["activity"] for row in rows if _name_key(row.get("game", "")) == wanted}
+	return "\n\n".join(
+		_event_details(data, f"{matches[0]} ({activity})", activity, matches[0]) for activity in activities.values()
+	)
+
+
+def answer_item(data: CampData, name: str) -> str:
+	"""Show how many of an item there are, where it comes from, its status and what uses it."""
+	items = [item for item in data.records("items") if item.get("item")]
+	if not items:
+		return "The Items tab has no items yet."
+	if not name:
+		return f"Which item? For example: /item {items[0]['item']}"
+
+	matches = _find_names([item["item"] for item in items], name)
+	if not matches:
+		return f"No item found for '{name}'."
+	if len(matches) > 1:
+		return f"Several items match '{name}':\n" + "\n".join(matches)
+
+	item = next(item for item in items if item["item"] == matches[0])
+	lines = [item["item"]]
+	for label, column in [
+		("Total", "total"), ("Get from", "get_from"), ("Status", "status"), ("Return to", "return_to"), ("Notes", "notes"),
+	]:
+		if item.get(column):
+			lines.append(f"{label}: {item[column]}")
+
+	uses = [need for need in data.records("needs") if _name_key(need.get("item", "")) == _name_key(item["item"])]
+	if uses:
+		lines.append("Used for:")
+	for need in uses:
+		where = need.get("game") or need.get("activity") or "not set"
+		by = f", by {need['needed_by']}" if need.get("needed_by") else ""
+		lines.append(f"- {where}: {need.get('quantity') or '?'}{by}")
+	return "\n".join(lines)
+
+
+def answer_missing(data: CampData, _: str) -> str:
+	"""List the items that are not obtained yet, grouped by where to get them."""
+	items = [item for item in data.records("items") if item.get("item")]
+	if not items:
+		return "The Items tab has no items yet."
+
+	missing = [item for item in items if item.get("status", "").casefold() not in OBTAINED_STATUSES]
+	if not missing:
+		return "Everything has been obtained."
+
+	by_source: dict[str, list[str]] = {}
+	for item in missing:
+		line = f"- {item['item']}: {item.get('total') or '?'}"
+		by_source.setdefault(item.get("get_from") or "Source not set", []).append(line)
+	groups = [f"{source}\n" + "\n".join(by_source[source]) for source in sorted(by_source, key=str.casefold)]
+	return f"Not obtained yet ({len(missing)} of {len(items)} items):\n\n" + "\n\n".join(groups)
 
 
 def shorten(text: str, limit: int = TELEGRAM_TEXT_LIMIT) -> str:
@@ -74,63 +128,80 @@ def shorten(text: str, limit: int = TELEGRAM_TEXT_LIMIT) -> str:
 	return kept.rstrip() + SHORTENED_NOTE
 
 
-def _event_details(data: CampData, event: dict[str, str], places: dict[str, str]) -> str:
-	day = _day_label(event["day"]) if event.get("day") else "day not set"
-	lines = [event["name"], f"When: {day}, {_time_range(event)}", f"Place: {_place(event, places)}"]
+def _event_details(data: CampData, title: str, activity: str, game: str) -> str:
+	"""Describe an activity. If game is given, list only that game's items."""
+	lines = [title]
+	times = [row for row in data.records("schedule") if _name_key(row.get("activity", "")) == _name_key(activity)]
+	for event in times:
+		day = _day_label(event["day"]) if event.get("day") else "day not set"
+		lines += [f"When: {day}, {_time_range(event)}", f"Place: {_place(event)}"]
+		if event.get("notes"):
+			lines.append(f"Notes: {event['notes']}")
+	if not times:
+		lines.append("When: not in the Schedule tab")
 
-	items = {item["id"]: item for item in data.records("items") if item.get("id")}
-	needed = [
-		allocation
-		for allocation in data.records("allocations")
-		if event.get("id") and allocation.get("event_id") == event["id"]
-	]
-	if not needed:
+	items = {_name_key(item.get("item", "")): item for item in data.records("items")}
+	# Items for the whole activity come first, so they don't look like part of a game.
+	lines_by_game: dict[str, list[str]] = {"": []}
+	for need in data.records("needs"):
+		if _name_key(need.get("activity", "")) != _name_key(activity):
+			continue
+		if game and _name_key(need.get("game", "")) != _name_key(game):
+			continue
+		item = items.get(_name_key(need.get("item", "")))
+		lines_by_game.setdefault(need.get("game", ""), []).append(_need_line(need, item))
+
+	if not any(lines_by_game.values()):
 		return "\n".join(lines + ["Items: none listed"])
-
 	lines.append("Items:")
-	for allocation in needed:
-		item = items.get(allocation.get("item_id", ""), {})
-		lines.append("- " + _item_line(allocation, item))
+	for game_name, need_lines in lines_by_game.items():
+		if game_name and not game:
+			lines.append(f"\n{game_name}")
+		lines += need_lines
 	return "\n".join(lines)
 
 
-def _item_line(allocation: dict[str, str], item: dict[str, str]) -> str:
-	name = item.get("name") or f"unknown item (id {allocation.get('item_id') or 'not set'})"
-	needed = allocation.get("needed_amount", "")
-	in_stock = item.get("current_amount", "")
-	line = f"{name}: need {needed or '?'}, have {in_stock or '?'}"
-
-	needed_number, stock_number = _parse_number(needed), _parse_number(in_stock)
-	if needed_number is not None and stock_number is not None and needed_number > stock_number:
-		line += f" (short by {needed_number - stock_number:,.10g})"
-	return line
+def _need_line(need: dict[str, str], item: dict[str, str] | None) -> str:
+	line = f"- {need.get('item') or '(no item)'}: {need.get('quantity') or '?'}"
+	if item is None:
+		return line + " | not in the Items tab"
+	status = item.get("status") or "status not set"
+	if status.casefold() not in OBTAINED_STATUSES and item.get("get_from"):
+		status += f" | {item['get_from']}"
+	return f"{line} | {status}"
 
 
-def _names_by_id(data: CampData, table_name: str) -> dict[str, str]:
-	return {row["id"]: row.get("name", "") for row in data.records(table_name) if row.get("id")}
+def _find_names(names: list[str], wanted: str) -> list[str]:
+	"""Return the name that equals wanted, or else every name that contains it, without repeats."""
+	by_key: dict[str, str] = {}
+	for name in names:
+		by_key.setdefault(_name_key(name), name)
+	key = _name_key(wanted)
+	if key in by_key:
+		return [by_key[key]]
+	return [name for name_key, name in by_key.items() if key and key in name_key]
 
 
-def _name(event: dict[str, str]) -> str:
-	return event.get("name") or "(no name)"
+def _name_key(name: str) -> str:
+	"""Let names match whatever their capitals, spacing or apostrophes, which phones often curl."""
+	return " ".join(re.sub(r"['\u2018\u2019]", "", name.casefold()).split())
 
 
-def _place(event: dict[str, str], places: dict[str, str]) -> str:
-	location_id = event.get("location_id", "")
-	if not location_id:
-		return "not set"
-	return places.get(location_id) or f"unknown (id {location_id})"
+def _place(event: dict[str, str]) -> str:
+	return event.get("place") or "not set"
 
 
 def _time_range(event: dict[str, str]) -> str:
-	start, end = event.get("start_time", ""), event.get("end_time", "")
+	start, end = event.get("start", ""), event.get("end", "")
 	if start and end:
 		return f"{start} to {end}"
 	return start or (f"until {end}" if end else "time not set")
 
 
 def _day_key(day: str) -> str:
-	"""Let '1', 'day 1' and 'Day 1' all mean the same day."""
-	return re.sub(r"^day\s*(?=\d)", "", day.strip().casefold())
+	"""Let '1', 'day 1' and 'Day 1 (12/12)' all mean the same day."""
+	without_date = re.sub(r"\s*\(.*\)$", "", day.strip().casefold())
+	return re.sub(r"^day\s*(?=\d)", "", without_date)
 
 
 def _day_label(day: str) -> str:
@@ -151,13 +222,3 @@ def _parse_time(value: str) -> float:
 	elif suffix == "am" and hour == 12:
 		hour = 0
 	return hour * 60 + minute
-
-
-def _parse_number(value: str) -> float | None:
-	if re.fullmatch(r"\d{1,3}(,\d{3})+(\.\d+)?", value):
-		value = value.replace(",", "")
-	try:
-		number = float(value)
-	except ValueError:
-		return None
-	return number if math.isfinite(number) else None

@@ -5,10 +5,12 @@ import threading
 import time
 from dataclasses import dataclass
 
+from gspread.exceptions import SpreadsheetNotFound
+
 from .google_sheets import GoogleSheets
 
 # The bot reads only these tabs, so any other tab in the sheet stays private.
-CAMP_TABS = ('events', 'items', 'allocations', 'locations', 'facilities', 'categories')
+CAMP_TABS = ('schedule', 'items', 'needs')
 CACHE_SECONDS = 60
 RETRY_SECONDS = 10
 logger = logging.getLogger(__name__)
@@ -42,6 +44,7 @@ class CampData:
 # Kept in memory only. A restart clears it, and the next question loads the sheet again.
 _cached: CampData | None = None
 _next_load = 0.0
+_problem = ''
 _load_lock = threading.Lock()
 
 
@@ -60,16 +63,29 @@ def load_camp_data() -> CampData:
       # After a failed first load, waiting messages share the failure instead of each trying again.
       _next_load = time.monotonic() + (CACHE_SECONDS if _cached else RETRY_SECONDS)
     if _cached is None:
-      raise SheetUnavailableError('Could not load the Google Sheet. Please try again in a minute.')
+      raise SheetUnavailableError(f'Could not load the Google Sheet. {_problem}')
     return _cached
 
 
 def _load_from_google(last_copy: CampData | None) -> CampData | None:
+  global _problem
   try:
     sheet_id = os.getenv('SHEET_ID', '').strip().strip('"\'')
     if not sheet_id:
       raise ValueError('SHEET_ID is not configured')
     return CampData(GoogleSheets(sheet_id).read_tabs(CAMP_TABS), is_current=True)
-  except Exception:
+  except Exception as error:
+    _problem = _explain(error)
     logger.exception('Could not load the Google Sheet')
     return CampData(last_copy.tables, is_current=False) if last_copy else None
+
+
+def _explain(error: Exception) -> str:
+  """Say what to check, in words that are safe to show in the chat."""
+  if not os.getenv('SHEET_ID', '').strip():
+    return 'The SHEET_ID setting is empty.'
+  if isinstance(error, SpreadsheetNotFound):
+    return 'No sheet has this ID. Check the SHEET_ID setting.'
+  if isinstance(error, PermissionError):
+    return "The bot has no access to it. Share the sheet with the bot's Google address, or turn on the Google Sheets API."
+  return 'Please try again in a minute.'

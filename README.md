@@ -1,13 +1,15 @@
 # Camp Logger
 
-A Telegram bot that lets camp helpers look up events, places and items. The camp logistics IC keeps the data in one Google Sheet, and the bot only reads it.
+A Telegram bot that lets camp helpers look up the schedule and the items each game needs. The camp logistics IC keeps the data in one Google Sheet, and the bot only reads it.
 
 ## Bot commands
 
 | Command | What it shows |
 |---|---|
 | `/day 1` | The events on a day, in time order, with places |
-| `/event Campfire` | An event's time, place and items, and any shortage |
+| `/event Dodge Ball` | When and where an activity or game is, and the items it needs |
+| `/item Rope` | How many, where to get it, its status, who it goes back to, and what uses it |
+| `/missing` | Items not obtained yet, grouped by where to get them |
 | `/tables` | A whole table as an image |
 
 Changes in the sheet reach the bot within about a minute.
@@ -16,16 +18,13 @@ Changes in the sheet reach the bot within about a minute.
 
 Each table is a tab, with these column names in the first row. The bot ignores every other tab.
 
-| Tab | Columns |
-|---|---|
-| `events` | id, name, day, start_time, end_time, location_id |
-| `items` | id, name, current_amount, status, get_from, is_reusable, notes |
-| `allocations` | id, item_id, event_id, needed_amount, notes |
-| `locations` | id, name, space, sheltered, air_conditioned, power_plug, hazards, notes |
-| `facilities` | id, location_id, type, gender, count, notes |
-| `categories` | id, name |
+| Tab | One row for each | Columns |
+|---|---|---|
+| `Schedule` | activity | Day, Start, End, Activity, Place, Notes |
+| `Items` | item | Item, Category, Total, Get From, Status, Return To, Notes |
+| `Needs` | item that a game or activity uses | Item, Activity, Game, Quantity, Needed By, Notes |
 
-An allocation says which item an event needs, using the ids from those two tabs. Everyone in the bot's group can see all columns in these tabs through `/tables`, so keep private details in another tab.
+The tabs are linked by the names of items and activities, so spell them the same way in each tab. The status is Not obtained, Obtained or Returned. Everyone in the bot's group can see all columns in these tabs through `/tables`, so keep private details in another tab.
 
 ## Settings
 

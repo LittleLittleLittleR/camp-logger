@@ -104,9 +104,9 @@ class AccessTests(AppTestCase):
 		for text in ("/start", "/help", "/day 1", "/tables"):
 			self.send_update(message={"text": text, "chat": {"id": OTHER_CHAT}})
 		self.send_update(callback_query={
-			"id": "1", "data": "table:get:events", "message": {"message_id": 5, "chat": {"id": OTHER_CHAT}},
+			"id": "1", "data": "table:get:schedule", "message": {"message_id": 5, "chat": {"id": OTHER_CHAT}},
 		})
-		self.send_update(callback_query={"id": "1", "data": "table:get:events"})
+		self.send_update(callback_query={"id": "1", "data": "table:get:schedule"})
 		self.send_update(message={"chat": {"id": OTHER_CHAT}, "migrate_to_chat_id": -100})
 		self.telegram.assert_not_called()
 		self.sheet.assert_not_called()
@@ -122,7 +122,7 @@ class AccessTests(AppTestCase):
 			self.telegram.reset_mock()
 			self.send_update(message={"text": "hello", "chat": {"id": OTHER_CHAT}})
 			self.send_update(callback_query={
-				"id": "1", "data": "table:get:events", "message": {"message_id": 5, "chat": {"id": OTHER_CHAT}},
+				"id": "1", "data": "table:get:schedule", "message": {"message_id": 5, "chat": {"id": OTHER_CHAT}},
 			})
 			self.telegram.assert_not_called()
 		self.sheet.assert_not_called()

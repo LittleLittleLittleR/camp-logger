@@ -5,29 +5,41 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from gspread.exceptions import SpreadsheetNotFound
 
 from sheets import camp_data
 from sheets.camp_data import CampData
 from telegram import tele_main
-from telegram.camp_answers import SHORTENED_NOTE, _parse_number, _parse_time, answer_day, shorten
+from telegram.camp_answers import SHORTENED_NOTE, _parse_time, answer_day, shorten
 from tests.test_access import CHAT, AppTestCase
 
 CAMP_TABS = {
-	"events": (
-		["id", "name", "day", "start_time", "end_time", "location_id"],
+	"schedule": (
+		["Day", "Start", "End", "Activity", "Place", "Notes"],
 		[
-			["1", "Campfire", "1", "19:30", "21:00", "1"],
-			["2", "Hike", "1", "9:00", "11:00", "9"],
-			["3", "Camp breakfast", "2", "", "", ""],
+			["1", "7:30 PM", "9:00 PM", "Versus Games", "Hall", "Bring water"],
+			["1", "9:00 AM", "11:00 AM", "Hike", "", ""],
+			["2", "", "", "Camp breakfast", "Canteen", ""],
 		],
 	),
-	"locations": (["id", "name"], [["1", "COOS Chapel"]]),
-	"items": (["id", "name", "current_amount"], [["1", "Rope", "9"], ["2", "Torch", "20"]]),
-	"allocations": (
-		["id", "item_id", "event_id", "needed_amount"],
-		[["1", "1", "1", "10"], ["2", "2", "1", "10"], ["3", "8", "2", ""]],
+	"items": (
+		["Item", "Total", "Get From", "Status", "Return To", "Notes"],
+		[
+			["Chair", "24", "Campsite", "Not obtained", "", ""],
+			["Plastic Cup", "20", "Church", "Obtained", "Church", "Wash first"],
+			["Foam Ball", "6", "Borrow (CCSS)", "", "CCSS", ""],
+			["Paper Cup", "", "", "Returned", "", ""],
+		],
 	),
-	"categories": (["id", "name"], []),
+	"needs": (
+		["Item", "Activity", "Game", "Quantity", "Needed By"],
+		[
+			["Chair", "Versus Games", "Captain's Ball", "2", "Day 0"],
+			["Plastic Cup", "Versus Games", "Dodge Ball", "12", ""],
+			["foam ball ", "Versus Games", "Dodge Ball", "5", ""],
+			["Whistle", "Versus Games", "", "", ""],
+		],
+	),
 }
 
 
@@ -46,64 +58,101 @@ class CampAnswerTests(AppTestCase):
 		self.assertEqual(
 			self.ask("/day 1"),
 			"Events on Day 1:\n"
-			"\n9:00 to 11:00: Hike\nPlace: unknown (id 9)\n"
-			"\n19:30 to 21:00: Campfire\nPlace: COOS Chapel",
+			"\n9:00 AM to 11:00 AM: Hike\nPlace: not set\n"
+			"\n7:30 PM to 9:00 PM: Versus Games\nPlace: Hall\nNotes: Bring water",
 		)
 		for same_question in ("/day Day 1", "/DAY@camp_bot  day1", "/day\n1", "/day\t1"):
 			self.assertEqual(self.ask(same_question), self.ask("/day 1"))
-		self.assertIn("time not set: Camp breakfast\nPlace: not set", self.ask("/day 2"))
+		self.assertIn("time not set: Camp breakfast\nPlace: Canteen", self.ask("/day 2"))
 
 	def test_day_without_a_match_lists_known_days(self):
 		self.assertIn("Days with events: 1, 2", self.ask("/day"))
 		self.assertIn("No events found for '5'.\nDays with events: 1, 2", self.ask("/day 5"))
 
-	def test_event_shows_items_and_compares_amounts_as_numbers(self):
+	def test_event_shows_an_activity_with_items_by_game(self):
 		self.assertEqual(
-			self.ask("/event campfire"),
-			"Campfire\nWhen: Day 1, 19:30 to 21:00\nPlace: COOS Chapel\nItems:\n"
-			"- Rope: need 10, have 9 (short by 1)\n"
-			"- Torch: need 10, have 20",
+			self.ask("/event versus games"),
+			"Versus Games\nWhen: Day 1, 7:30 PM to 9:00 PM\nPlace: Hall\nNotes: Bring water\nItems:\n"
+			"- Whistle: ? | not in the Items tab\n"
+			"\nCaptain's Ball\n- Chair: 2 | Not obtained | Campsite\n"
+			"\nDodge Ball\n- Plastic Cup: 12 | Obtained\n- foam ball: 5 | status not set | Borrow (CCSS)",
 		)
-		self.assertIn("unknown item (id 8): need ?, have ?", self.ask("/event Hike"))
-		self.assertIn("Items: none listed", self.ask("/event breakfast"))
+		self.assertIn("Items: none listed", self.ask("/event Hike"))
+
+	def test_event_shows_one_game(self):
+		reply = self.ask("/event captain\N{RIGHT SINGLE QUOTATION MARK}s  ball")
+		self.assertTrue(reply.startswith("Captain's Ball (Versus Games)\nWhen: Day 1"), reply)
+		self.assertTrue(reply.endswith("Items:\n- Chair: 2 | Not obtained | Campsite"), reply)
+
+	def test_game_in_two_activities_shows_both(self):
+		columns, rows = CAMP_TABS["needs"]
+		self.tabs["needs"] = (columns, [*rows, ["Rope", "Hike", "Dodge Ball", "3", ""]])
+		reply = self.ask("/event dodge ball")
+		self.assertIn("Dodge Ball (Versus Games)", reply)
+		self.assertIn("Dodge Ball (Hike)\nWhen: Day 1, 9:00 AM to 11:00 AM\nPlace: not set\nItems:\n- Rope: 3", reply)
+
+	def test_names_of_only_punctuation_match_nothing(self):
+		self.assertIn("No event found", self.ask("/event '"))
+		self.assertIn("No event found", self.ask("/event dodgeball"))
+
+	def test_event_missing_from_the_schedule(self):
+		self.tabs["schedule"] = (["Day", "Activity"], [])
+		self.assertIn("When: not in the Schedule tab\nItems:\n- Plastic Cup: 12", self.ask("/event dodge"))
+
+	def test_item_shows_its_source_and_uses(self):
+		self.assertEqual(
+			self.ask("/item chair"),
+			"Chair\nTotal: 24\nGet from: Campsite\nStatus: Not obtained\nUsed for:\n- Captain's Ball: 2, by Day 0",
+		)
+		self.assertIn("Return to: Church\nNotes: Wash first\nUsed for:\n- Dodge Ball: 12", self.ask("/item plastic"))
+		self.assertEqual(self.ask("/item cup"), "Several items match 'cup':\nPlastic Cup\nPaper Cup")
+		self.assertIn("No item found for 'tent'", self.ask("/item tent"))
+		self.assertIn("Which item?", self.ask("/item"))
+
+	def test_missing_lists_items_by_source(self):
+		self.assertEqual(
+			self.ask("/missing"),
+			"Not obtained yet (2 of 4 items):\n\nBorrow (CCSS)\n- Foam Ball: 6\n\nCampsite\n- Chair: 24",
+		)
+		self.tabs["items"] = (["Item", "Status"], [["Rope", "OBTAINED"]])
+		self.reload_next_time()
+		self.assertEqual(self.ask("/missing"), "Everything has been obtained.")
 
 	def test_times_sort_in_common_formats(self):
 		times = ["12:15 am", "7.30am", "9", "930", "11:00:00 AM", "1:10 p.m.", "1530", "6pm", "19:30hrs", "24:00", "after lunch"]
 		self.assertEqual(sorted(reversed(times), key=_parse_time), times)
 
-	def test_amounts(self):
-		for text, number in [("1,000", 1000), ("2.5", 2.5), ("1,5", None), ("10m", None), ("inf", None), ("nan", None), ("", None)]:
-			with self.subTest(text=text):
-				self.assertEqual(_parse_number(text), number)
-
 	def test_exact_event_name_wins_over_partial_matches(self):
-		columns, rows = CAMP_TABS["events"]
-		self.tabs["events"] = (columns, [["4", "Hike briefing", "1", "", "", ""], *rows])
+		columns, rows = CAMP_TABS["schedule"]
+		self.tabs["schedule"] = (columns, [["1", "", "", "Hike briefing", "", ""], *rows])
 		self.assertTrue(self.ask("/event hike").startswith("Hike\n"))
 
 	def test_event_with_several_or_no_matches(self):
-		self.assertEqual(self.ask("/event camp"), "Several events match 'camp':\nCampfire\nCamp breakfast")
+		self.assertEqual(self.ask("/event ball"), "Several events match 'ball':\nCaptain's Ball\nDodge Ball")
 		self.assertIn("No event found for 'swim'", self.ask("/event swim"))
 		self.assertIn("Which event?", self.ask("/event"))
 
 	def test_blank_and_repeated_headers_do_not_break_answers(self):
-		self.tabs["events"] = (["id", "Name ", "Day", "", "name", "Start Time"], [["1", "Hike", "1", "x", "Other", "9:00"], [""] * 6])
+		self.tabs["schedule"] = (["Activity ", "DAY", "", "activity", "Start"], [["Hike", "1", "x", "Other", "9:00"], [""] * 5])
 		self.assertIn("9:00: Hike", self.ask("/day 1"))
 
 	def test_empty_sheet(self):
 		self.tabs = {}
 		self.assertIn("no days filled in", self.ask("/day 1"))
-		self.assertIn("no events yet", self.ask("/event Hike"))
+		self.assertIn("no activities yet", self.ask("/event Hike"))
+		self.assertIn("no items yet", self.ask("/item Rope"))
+		self.assertIn("no items yet", self.ask("/missing"))
 		self.assertIn("no camp tables yet", self.ask("/tables"))
 
 	def test_day_spellings_are_listed_once(self):
-		self.tabs["events"] = (["name", "day"], [["A", "Day 1"], ["B", "1"], ["C", "2"]])
-		self.assertIn("Days with events: Day 1, 2", self.ask("/day"))
+		self.tabs["schedule"] = (["Activity", "Day"], [["A", "Day 1 (12/12)"], ["B", "1"], ["C", "2"]])
+		self.assertIn("Days with events: Day 1 (12/12), 2", self.ask("/day"))
+		self.assertIn("time not set: B", self.ask("/day 1"))
 
 	def test_sheet_is_reloaded_after_the_cache_expires(self):
 		self.ask("/day 1")
-		self.tabs["events"] = (["id", "name", "day"], [["1", "Bonfire", "1"]])
-		self.assertIn("Campfire", self.ask("/day 1"))
+		self.tabs["schedule"] = (["Activity", "Day"], [["Bonfire", "1"]])
+		self.assertIn("Hike", self.ask("/day 1"))
 		self.reload_next_time()
 		self.assertIn("Bonfire", self.ask("/day 1"))
 
@@ -114,10 +163,10 @@ class CampAnswerTests(AppTestCase):
 			for _ in range(2):
 				reply = self.ask("/day 1")
 				self.assertIn("may be out of date", reply)
-				self.assertIn("Campfire", reply)
+				self.assertIn("Hike", reply)
 			self.assertEqual(google.call_count, 1)
 			data = camp_data.load_camp_data()
-		self.assertIn("may be out of date", tele_main._table_contents_reply("events", data)["caption"])
+		self.assertIn("may be out of date", tele_main._table_contents_reply("schedule", data)["caption"])
 
 		self.reload_next_time()
 		self.assertNotIn("may be out of date", self.ask("/day 1"))
@@ -131,7 +180,7 @@ class CampAnswerTests(AppTestCase):
 			self.assertIn("Commands:", self.ask("/help"))
 			self.assertEqual(google.call_count, 1)
 		self.reload_next_time()
-		self.assertIn("Campfire", self.ask("/day 1"))
+		self.assertIn("Hike", self.ask("/day 1"))
 
 	def press(self, button):
 		self.send_update(callback_query={
@@ -144,10 +193,12 @@ class CampAnswerTests(AppTestCase):
 		self.assertEqual([row[0]["text"] for row in keyboard], list(CAMP_TABS))
 
 		with patch.object(tele_main, "_send_telegram_photo") as send_photo:
-			self.press("table:get:events")
-		self.assertEqual(send_photo.call_args.kwargs["caption"], "events (3 rows)")
+			self.press("table:get:schedule")
+		self.assertEqual(send_photo.call_args.kwargs["caption"], "schedule (3 rows)")
 
-		self.press("table:get:categories")
+		self.tabs["needs"] = (["Item"], [])
+		self.reload_next_time()
+		self.press("table:get:needs")
 		self.assertIn("has no rows", self.telegram.call_args.kwargs["payload"]["text"])
 		self.press("table:select:private notes")
 		self.assertIn("does not exist", self.telegram.call_args.kwargs["payload"]["text"])
@@ -189,16 +240,24 @@ class CampAnswerTests(AppTestCase):
 
 	def test_missing_sheet_id_is_reported(self):
 		with patch.dict("os.environ", {"SHEET_ID": ""}), self.assertLogs(camp_data.logger, "ERROR") as logs:
-			self.assertIn("Please try again", self.ask("/day 1"))
+			self.assertIn("SHEET_ID setting is empty", self.ask("/day 1"))
 		self.assertIn("SHEET_ID is not configured", logs.output[0])
 
+	def test_sheet_problems_say_what_to_check(self):
+		for error, advice in [(SpreadsheetNotFound("private"), "Check the SHEET_ID"), (PermissionError("private"), "Share the sheet")]:
+			self.reload_next_time()
+			with patch.object(camp_data, "GoogleSheets", side_effect=error), self.assertLogs(camp_data.logger, "ERROR"):
+				reply = self.ask("/day 1")
+			self.assertIn(advice, reply)
+			self.assertNotIn("private", reply)
+
 	def test_help_lists_every_command(self):
-		for command in ("/day", "/event", "/tables"):
+		for command in ("/day", "/event", "/item", "/missing", "/tables"):
 			self.assertIn(command, self.ask("/help"))
 
 	def test_long_answers_fit_in_one_message(self):
 		rows = [[str(i), "\N{CAMPING}" * 20, "1"] for i in range(300)]
-		data = CampData({"events": (["id", "name", "day"], rows)}, is_current=True)
+		data = CampData({"schedule": (["id", "activity", "day"], rows)}, is_current=True)
 		reply = shorten(answer_day(data, "1"))
 		self.assertTrue(reply.endswith(SHORTENED_NOTE))
 		self.assertLessEqual(len(reply.encode("utf-16-le")) // 2, 4096)
