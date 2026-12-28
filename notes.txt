@@ -1,3 +1,8 @@
+Note: this is an early plan, kept for history. The database and the two-way sync it describes no longer exist.
+For the current app, see README.md and docs/developer-guide.md.
+
+----------------------------------------
+
 
 Changes to be made
 - allocation should hold a category ID field
