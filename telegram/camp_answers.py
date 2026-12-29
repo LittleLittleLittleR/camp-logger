@@ -101,16 +101,24 @@ def answer_missing(data: CampData, _: str) -> str:
 	if not items:
 		return "The Items tab has no items yet."
 
-	missing = [item for item in items if item.get("status", "").casefold() not in OBTAINED_STATUSES]
-	if not missing:
+	by_source = missing_by_source(data)
+	if not by_source:
 		return "Everything has been obtained."
 
-	by_source: dict[str, list[str]] = {}
-	for item in missing:
-		line = f"- {item['item']}: {item.get('total') or '?'}"
-		by_source.setdefault(item.get("get_from") or "Source not set", []).append(line)
-	groups = [f"{source}\n" + "\n".join(by_source[source]) for source in sorted(by_source, key=str.casefold)]
-	return f"Not obtained yet ({len(missing)} of {len(items)} items):\n\n" + "\n\n".join(groups)
+	groups = []
+	for source, missing in by_source.items():
+		groups.append("\n".join([source] + [f"- {item['item']}: {item.get('total') or '?'}" for item in missing]))
+	missing_count = sum(len(missing) for missing in by_source.values())
+	return f"Not obtained yet ({missing_count} of {len(items)} items):\n\n" + "\n\n".join(groups)
+
+
+def missing_by_source(data: CampData) -> dict[str, list[dict[str, str]]]:
+	"""Return the items that are not obtained yet, grouped by where to get them, in alphabetical order."""
+	by_source: dict[str, list[dict[str, str]]] = {}
+	for item in data.records("items"):
+		if item.get("item") and item.get("status", "").casefold() not in OBTAINED_STATUSES:
+			by_source.setdefault(item.get("get_from") or "Source not set", []).append(item)
+	return dict(sorted(by_source.items(), key=lambda group: group[0].casefold()))
 
 
 def shorten(text: str, limit: int = TELEGRAM_TEXT_LIMIT) -> str:

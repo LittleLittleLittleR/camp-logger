@@ -1,27 +1,24 @@
 import asyncio
 import hmac
+import json
 import os
 import logging
-import struct
-from typing import Any, Optional
+from typing import Any
 
 import httpx
-import io
-try:
-	from PIL import Image, ImageDraw, ImageFont
-	PIL_AVAILABLE = True
-except Exception:
-	PIL_AVAILABLE = False
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 
 from sheets.camp_data import CampData, SheetUnavailableError, load_camp_data
 from .camp_answers import answer_day, answer_event, answer_item, answer_missing, shorten
 from .model import TelegramCallbackQuery, TelegramMessage, TelegramUpdate
+from .table_image import draw_full_table, draw_missing, draw_table
 
 load_dotenv()
 logger = logging.getLogger("telegram.webhook")
 TELEGRAM_TIMEOUT_SECONDS = 15.0
+# The most photos that Telegram accepts in one message.
+ALBUM_SIZE = 10
 
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -363,7 +360,9 @@ async def _handle_callback_query(callback_query: TelegramCallbackQuery) -> dict[
 		return {"ok": True, "handled": True}
 
 	if action.startswith("table:get:"):
-		await _send_bot_reply(message.chat.id, _table_contents_reply(action[len("table:get:") :], data))
+		# Drawing a long table takes a moment, so do it in a thread too.
+		reply = await asyncio.to_thread(_table_contents_reply, action[len("table:get:") :], data)
+		await _send_bot_reply(message.chat.id, reply)
 		return {"ok": True, "handled": True}
 
 	return {"ok": True, "handled": False, "reason": "Unsupported callback data"}
@@ -392,146 +391,34 @@ def _help_text() -> str:
 	)
 
 
-def _render_table_image(columns: list[str], rows: list[tuple]) -> bytes:
-	if not PIL_AVAILABLE:
-		raise RuntimeError("Pillow library is not available. Install Pillow to enable image rendering.")
+async def _send_telegram_images(chat_id: int, images: list[bytes], caption: str) -> None:
+	"""Send images as photos, in albums of up to ALBUM_SIZE. The caption goes under the first album."""
+	for start in range(0, len(images), ALBUM_SIZE):
+		album = images[start : start + ALBUM_SIZE]
+		album_caption = caption if start == 0 else ""
+		if len(album) == 1:
+			await _upload_to_telegram("sendPhoto", chat_id, {"photo": ("table.png", album[0])}, {"caption": album_caption})
+			continue
 
-	# Render at natural size (no post-resize) so text stays crisp.
-	try:
-		font = ImageFont.truetype("DejaVuSansMono.ttf", size=22)
-	except Exception:
-		font = ImageFont.load_default()
-
-	tmp_img = Image.new("RGB", (1, 1), "white")
-	tmp_draw = ImageDraw.Draw(tmp_img)
-
-	def _measure_text(text: str) -> tuple[int, int]:
-		try:
-			left, top, right, bottom = tmp_draw.textbbox((0, 0), text, font=font)
-			return max(1, right - left), max(1, bottom - top)
-		except Exception:
-			left, top, right, bottom = font.getbbox(text)
-			return max(1, right - left), max(1, bottom - top)
-
-	padding_x = 14
-	padding_y = 10
-	_, base_text_height = _measure_text("Ag")
-	line_height = base_text_height + 6
-
-	# Split only on explicit newlines; do not auto-wrap or clip.
-	prepared_rows: list[list[list[str]]] = []
-	for row in rows:
-		prepared_row: list[list[str]] = []
-		for i, cell in enumerate(row):
-			text = "" if cell is None else str(cell)
-			lines = text.splitlines() if text else [""]
-			prepared_row.append(lines)
-		prepared_rows.append(prepared_row)
-
-	# Compute column widths from all contents so the image fits naturally.
-	col_widths: list[int] = []
-	for i, col in enumerate(columns):
-		header_w = _measure_text(str(col))[0]
-		col_w = header_w
-		for prepared_row in prepared_rows:
-			for line in prepared_row[i]:
-				line_w = _measure_text(line)[0]
-				if line_w > col_w:
-					col_w = line_w
-		col_widths.append(col_w + padding_x * 2)
-
-	# Row heights are dynamic because cells can wrap to multiple lines.
-	header_height = line_height + padding_y * 2
-	row_heights: list[int] = []
-	for prepared_row in prepared_rows:
-		max_lines_in_row = max(len(cell_lines) for cell_lines in prepared_row)
-		row_heights.append(max_lines_in_row * line_height + padding_y * 2)
-
-	table_width = sum(col_widths)
-	table_height = header_height + sum(row_heights)
-
-	img = Image.new("RGB", (max(table_width, 64), max(table_height, 64)), "white")
-	draw = ImageDraw.Draw(img)
-
-	# Header
-	x = 0
-	y = 0
-	for i, col in enumerate(columns):
-		draw.rectangle([x, y, x + col_widths[i], y + header_height], fill=(242, 244, 247))
-		draw.text((x + padding_x, y + padding_y), str(col), fill=(20, 24, 32), font=font)
-		x += col_widths[i]
-
-	# Body with zebra striping
-	y = header_height
-	for row_index, prepared_row in enumerate(prepared_rows):
-		row_h = row_heights[row_index]
-		if row_index % 2 == 1:
-			draw.rectangle([0, y, table_width, y + row_h], fill=(249, 250, 252))
-
-		x = 0
-		for i, cell_lines in enumerate(prepared_row):
-			for line_index, line in enumerate(cell_lines):
-				draw.text(
-					(x + padding_x, y + padding_y + line_index * line_height),
-					line,
-					fill=(33, 37, 41),
-					font=font,
-				)
-			x += col_widths[i]
-		y += row_h
-
-	# Grid lines
-	grid = (210, 214, 220)
-	x = 0
-	for w in col_widths:
-		draw.line([(x, 0), (x, table_height)], fill=grid, width=1)
-		x += w
-	draw.line([(x - 1, 0), (x - 1, table_height)], fill=grid, width=1)
-
-	y = 0
-	draw.line([(0, y), (table_width, y)], fill=grid, width=1)
-	y += header_height
-	draw.line([(0, y), (table_width, y)], fill=grid, width=1)
-	for row_h in row_heights:
-		y += row_h
-		draw.line([(0, y), (table_width, y)], fill=grid, width=1)
-
-	buf = io.BytesIO()
-	img.save(buf, format="PNG", optimize=False)
-	buf.seek(0)
-	return buf.read()
+		files = {f"page{number}": (f"page{number}.png", image) for number, image in enumerate(album, start=start + 1)}
+		media = [{"type": "photo", "media": f"attach://{name}"} for name in files]
+		media[0]["caption"] = album_caption
+		await _upload_to_telegram("sendMediaGroup", chat_id, files, {"media": json.dumps(media)})
 
 
-def _fits_photo_limits(image_bytes: bytes) -> bool:
-	"""Check Telegram's sendPhoto limits: width + height up to 10,000 and a side ratio up to 20."""
-	# A PNG file stores its width and height in bytes 16 to 24.
-	width, height = struct.unpack(">II", image_bytes[16:24])
-	return width + height <= 10_000 and max(width, height) <= 20 * min(width, height)
-
-
-async def _send_telegram_photo(chat_id: int, image_bytes: bytes, filename: str = "table.png", caption: str | None = None) -> dict[str, Any]:
-	# Telegram refuses very large or very narrow photos, but accepts the same image as a file.
-	kind = "photo" if _fits_photo_limits(image_bytes) else "document"
-	method = f"send{kind.capitalize()}"
+async def _upload_to_telegram(
+	method: str,
+	chat_id: int,
+	files: dict[str, tuple[str, bytes]],
+	fields: dict[str, str],
+) -> None:
+	"""Call a Telegram method that takes files."""
 	url = _build_telegram_api_url(method)
-
-	data = {"chat_id": str(chat_id)}
-	if caption:
-		data["caption"] = caption
-
-	files = {kind: (filename, image_bytes, "image/png")}
-
 	async with httpx.AsyncClient(timeout=TELEGRAM_TIMEOUT_SECONDS) as client:
-		response = await client.post(url, data=data, files=files)
+		response = await client.post(url, data={"chat_id": str(chat_id), **fields}, files=files)
 
-	if response.status_code >= 400:
-		raise HTTPException(status_code=502, detail=f"Telegram {method} failed: {response.text}")
-
-	data = response.json()
-	if not data.get("ok", False):
-		raise HTTPException(status_code=502, detail=f"Telegram {method} not ok: {data}")
-
-	return data
+	if response.status_code >= 400 or not response.json().get("ok", False):
+		raise HTTPException(status_code=502, detail=_hide_secret(f"Telegram {method} failed: {response.text}"))
 
 
 def _table_list(data: CampData) -> tuple[str, dict[str, Any] | None]:
@@ -563,23 +450,35 @@ def _table_contents_reply(table_name: str, data: CampData) -> Any:
 	if table_name not in data.tables:
 		return f"Table '{table_name}' does not exist."
 
-	columns, rows = data.tables[table_name]
-	if not rows:
+	row_count = len(data.records(table_name))
+	if not row_count:
 		return _with_freshness_note(f"Table '{table_name}' exists but has no rows.", data.is_current)
 
-	# Render image and instruct caller to send a photo to Telegram.
-	# Cap rows for image rendering to avoid extremely large images.
-	max_rows_for_image = 500
-	rows_for_image = rows[:max_rows_for_image]
 	try:
-		img_bytes = _render_table_image(columns, rows_for_image)
-	except Exception as exc:
-		# Fall back to text reply if image rendering is not available.
-		logger.exception("Image rendering failed for table %s: %s", table_name, exc)
-		return f"{table_name} ({len(rows)} rows) — unable to render image: {exc}"
+		pages = draw_table(table_name, data)
+		# A table on one page is already easy to read. A longer one also comes as a file with every column.
+		columns, rows = data.tables[table_name]
+		rows = [row for row in rows if any(cell.strip() for cell in row)]
+		full_table, shown_count = draw_full_table(columns, rows) if len(pages) > 1 else (None, 0)
+	except Exception:
+		logger.exception("Could not draw table %s", table_name)
+		return f"Could not draw the table '{table_name}'. /day, /event, /item and /missing still work."
 
-	caption = _with_freshness_note(f"{table_name} ({len(rows)} rows)", data.is_current)
-	return {"photo": img_bytes, "caption": caption}
+	caption = _with_freshness_note(f"{table_name} ({row_count} rows)", data.is_current)
+	is_complete = shown_count == len(rows)
+	file_caption = f"{'Full table' if is_complete else f'First {shown_count} rows'}, for zooming in"
+	return {"images": pages, "caption": caption, "file": full_table, "file_caption": file_caption}
+
+
+def _missing_reply(data: CampData) -> Any:
+	"""Answer /missing with images, or in text if nothing is missing or the images cannot be drawn."""
+	text = shorten(_with_freshness_note(answer_missing(data, ""), data.is_current))
+	try:
+		pages = draw_missing(data)
+	except Exception:
+		logger.exception("Could not draw the missing items")
+		return text
+	return {"images": pages, "caption": _with_freshness_note("Items not obtained yet", data.is_current)} if pages else text
 
 
 def _with_freshness_note(text: str, is_current: bool) -> str:
@@ -589,12 +488,16 @@ def _with_freshness_note(text: str, is_current: bool) -> str:
 	return f"Could not load the Google Sheet, so this may be out of date.\n\n{text}"
 
 
-def _camp_question_reply(text: str) -> str | None:
+def _camp_question_reply(text: str) -> Any:
 	"""Answer a camp question, or return None if the text is another command."""
 	command, *rest = text.split(maxsplit=1) or [""]
 	# In group chats Telegram sends "/day@botname".
-	answers = {"/day": answer_day, "/event": answer_event, "/item": answer_item, "/missing": answer_missing}
-	answer = answers.get(command.split("@")[0].lower())
+	answers = {"/day": answer_day, "/event": answer_event, "/item": answer_item}
+	name = command.split("@")[0].lower()
+	if name == "/missing":
+		return _missing_reply(load_camp_data())
+
+	answer = answers.get(name)
 	if answer is None:
 		return None
 
@@ -602,20 +505,18 @@ def _camp_question_reply(text: str) -> str | None:
 	return shorten(_with_freshness_note(answer(data, rest[0].strip() if rest else ""), data.is_current))
 
 
-async def _send_bot_reply(chat_id: int, reply: Any) -> dict[str, Any]:
-	if isinstance(reply, dict):
-		if reply.get("photo"):
-			return await _send_telegram_photo(
-				chat_id=chat_id,
-				image_bytes=reply["photo"],
-				caption=reply.get("caption"),
-			)
-
-		text = str(reply.get("text", ""))
-		reply_markup = reply.get("reply_markup")
-		return await _send_telegram_message(chat_id=chat_id, text=text, reply_markup=reply_markup)
-
-	return await _send_telegram_message(chat_id=chat_id, text=str(reply))
+async def _send_bot_reply(chat_id: int, reply: Any) -> None:
+	"""Send a reply: text, text with buttons, or images with an optional file."""
+	if not isinstance(reply, dict):
+		await _send_telegram_message(chat_id, str(reply))
+	elif "images" in reply:
+		await _send_telegram_images(chat_id, reply["images"], reply["caption"])
+		if reply.get("file"):
+			# Telegram shrinks photos but not files, so this one stays sharp when zoomed in.
+			files = {"document": ("full-table.png", reply["file"])}
+			await _upload_to_telegram("sendDocument", chat_id, files, {"caption": reply["file_caption"]})
+	else:
+		await _send_telegram_message(chat_id, reply["text"], reply["reply_markup"])
 
 
 def _handle_text_command(text: str) -> Any:
