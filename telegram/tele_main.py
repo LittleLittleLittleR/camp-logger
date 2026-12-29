@@ -136,7 +136,13 @@ async def _edit_telegram_message(
 	}
 	if reply_markup is not None:
 		payload["reply_markup"] = reply_markup
-	return await _call_telegram_api("editMessageText", payload=payload)
+	try:
+		return await _call_telegram_api("editMessageText", payload=payload)
+	except HTTPException as exc:
+		# Pressing a button twice asks for the text that is already shown, which Telegram reports as an error.
+		if "message is not modified" in str(exc.detail):
+			return {"ok": True}
+		raise
 
 
 async def _answer_callback_query(
@@ -264,6 +270,17 @@ async def _process_telegram_update(
 		await _send_telegram_message(message.migrate_to_chat_id, _setup_text(message.migrate_to_chat_id))
 		return {"ok": True, "handled": True}
 
+	try:
+		return await _answer_group(update, message)
+	except Exception:
+		# Report success anyway. After an error, Telegram sends the same update again and holds back
+		# the user's next button presses until that one works, so one failure would freeze every button.
+		logger.exception("Could not answer update_id=%s", update.update_id)
+		return await _apologise(message.chat.id)
+
+
+async def _answer_group(update: TelegramUpdate, message: TelegramMessage) -> dict[str, Any]:
+	"""Answer a command or button press from the allowed group."""
 	if update.callback_query:
 		logger.info(
 			"Webhook callback received: update_id=%s data=%s",
@@ -290,6 +307,15 @@ async def _process_telegram_update(
 	return {"ok": True, "handled": True}
 
 
+async def _apologise(chat_id: int) -> dict[str, Any]:
+	"""Tell the group that an answer failed, if Telegram can be reached."""
+	try:
+		await _send_telegram_message(chat_id, "Sorry, something went wrong. Please try again in a minute.")
+	except Exception:
+		logger.exception("Could not send the error message")
+	return {"ok": True, "handled": False, "reason": "Answer failed"}
+
+
 async def _reply_with_chat_id(message: TelegramMessage | None) -> dict[str, Any]:
 	"""Before a group is chosen, answer commands with only the chat's ID and no camp data."""
 	if not message or not (message.text or "").startswith("/"):
@@ -303,7 +329,11 @@ async def _handle_callback_query(callback_query: TelegramCallbackQuery) -> dict[
 	action = callback_query.data or ""
 	message = callback_query.message
 	# Acknowledge the button first, because Telegram rejects late answers and loading the sheet can be slow.
-	await _answer_callback_query(callback_query.id)
+	try:
+		await _answer_callback_query(callback_query.id)
+	except (HTTPException, httpx.HTTPError):
+		# This only stops the button's loading sign. Telegram refuses it for an old press, which can still be answered.
+		logger.warning("Could not acknowledge a button press", exc_info=True)
 	if not message:
 		return {"ok": True, "handled": True}
 

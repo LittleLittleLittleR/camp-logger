@@ -215,4 +215,4 @@ The code in `telegram/` is indented with tabs, and the code in `sheets/` with tw
 
 Vercel deploys every push to `main`, **even if CI fails**. Work on a branch, open a pull request, and merge it only after CI passes.
 
-After a deployment, check `/health` and ask the bot a question. If the bot does not answer, `/telegram/webhook-info` shows whether Telegram has the right address and why its last delivery failed. `set-webhook` connects it again.
+After a deployment, check `/health` and ask the bot a question. If the bot does not answer, `/telegram/webhook-info` shows whether Telegram has the right address and why its last delivery failed. `set-webhook` connects it again. If the group gets "Sorry, something went wrong", the reason is in the app's logs, not in `webhook-info`.
