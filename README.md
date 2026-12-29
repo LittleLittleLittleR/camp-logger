@@ -34,13 +34,13 @@ Each item line shows the quantity needed, the status and, if the item is still m
 | `/day 1` | The events on a day, in time order, with places |
 | `/event Team Games` | When and where an activity or game is, and the items it needs |
 | `/item Rope` | How many there are, where to get it, its status, who it goes back to, and what uses it |
-| `/missing` | Items not obtained yet, grouped by where to get them |
-| `/tables` | Buttons for viewing a whole table as an image |
+| `/missing` | An image of the items not obtained yet, grouped by where to get them |
+| `/tables` | Buttons for viewing a whole table as images that fit a phone. A long table also comes as one large file for zooming in. |
 | `/help` | The list of commands |
 
 If the bot does not answer, add its username to the command, such as `/day@` followed by the username, then ` 1`.
 
-Capital letters do not matter, and part of a name is enough: `/item buck` finds Bucket. If several names match, the bot lists them so that you can ask again. Images of long tables are hard to read, so use the other commands when you can.
+Capital letters do not matter, and part of a name is enough: `/item buck` finds Bucket. If several names match, the bot lists them so that you can ask again. Images cannot show Chinese characters or emoji. The text answers can.
 
 ## Fill in the sheet
 

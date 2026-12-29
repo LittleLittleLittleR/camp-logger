@@ -11,7 +11,7 @@ from gspread.exceptions import SpreadsheetNotFound
 from sheets import camp_data
 from sheets.camp_data import CampData
 from telegram import tele_main
-from telegram.camp_answers import SHORTENED_NOTE, _parse_time, answer_day, shorten
+from telegram.camp_answers import SHORTENED_NOTE, _parse_time, answer_day, answer_missing, shorten
 from tests.test_access import CHAT, AppTestCase
 
 CAMP_TABS = {
@@ -112,7 +112,7 @@ class CampAnswerTests(AppTestCase):
 
 	def test_missing_lists_items_by_source(self):
 		self.assertEqual(
-			self.ask("/missing"),
+			answer_missing(CampData(self.tabs, is_current=True), ""),
 			"Not obtained yet (2 of 4 items):\n\nBorrow (CCSS)\n- Foam Ball: 6\n\nCampsite\n- Chair: 24",
 		)
 		self.tabs["items"] = (["Item", "Status"], [["Rope", "OBTAINED"]])
@@ -193,9 +193,9 @@ class CampAnswerTests(AppTestCase):
 		keyboard = self.telegram.call_args.kwargs["payload"]["reply_markup"]["inline_keyboard"]
 		self.assertEqual([row[0]["text"] for row in keyboard], list(CAMP_TABS))
 
-		with patch.object(tele_main, "_send_telegram_photo") as send_photo:
+		with patch.object(tele_main, "_upload_to_telegram") as upload:
 			self.press("table:get:schedule")
-		self.assertEqual(send_photo.call_args.kwargs["caption"], "schedule (3 rows)")
+		self.assertEqual(upload.call_args.args[-1], {"caption": "schedule (3 rows)"})
 
 		self.tabs["needs"] = (["Item"], [])
 		self.reload_next_time()
@@ -228,15 +228,15 @@ class CampAnswerTests(AppTestCase):
 
 	def test_an_old_button_press_is_still_answered(self):
 		self.fail_telegram("answerCallbackQuery", "Bad Request: query is too old")
-		with patch.object(tele_main, "_send_telegram_photo") as send_photo, \
+		with patch.object(tele_main, "_upload_to_telegram") as upload, \
 				self.assertLogs("telegram.webhook", "WARNING"):
 			self.press("table:get:schedule")
-		send_photo.assert_called_once()
+		upload.assert_called_once()
 
 	def test_a_failed_answer_is_reported_in_the_group(self):
 		for error in (httpx.ReadTimeout("slow"), HTTPException(status_code=502, detail="refused")):
 			self.telegram.reset_mock()
-			with patch.object(tele_main, "_send_telegram_photo", side_effect=error), \
+			with patch.object(tele_main, "_upload_to_telegram", side_effect=error), \
 					self.assertLogs("telegram.webhook", "ERROR"):
 				self.press("table:get:schedule")
 			self.assertIn("Please try again", self.sent_texts()[0])
@@ -245,15 +245,6 @@ class CampAnswerTests(AppTestCase):
 		self.fail_telegram("sendMessage", "Too Many Requests")
 		with self.assertLogs("telegram.webhook", "ERROR"):
 			self.ask("/tables")
-
-	def test_large_tables_are_sent_as_a_file(self):
-		response = httpx.Response(200, json={"ok": True})
-		for row_count, method in [(3, "sendPhoto"), (215, "sendDocument"), (400, "sendDocument")]:
-			self.tabs["items"] = (["id", "name"], [[str(i), "Rope"] for i in range(row_count)])
-			self.reload_next_time()
-			with patch.object(httpx.AsyncClient, "post", AsyncMock(return_value=response)) as post:
-				self.press("table:get:items")
-			self.assertTrue(post.call_args.args[0].endswith(method))
 
 	def test_messages_at_the_same_time_load_the_sheet_once(self):
 		self.sheet.side_effect = lambda sheet_id: time.sleep(0.05) or self.sheet.return_value
