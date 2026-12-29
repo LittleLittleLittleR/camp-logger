@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from fastapi import HTTPException
 from gspread.exceptions import SpreadsheetNotFound
 
 from sheets import camp_data
@@ -204,6 +205,46 @@ class CampAnswerTests(AppTestCase):
 		self.assertIn("does not exist", self.telegram.call_args.kwargs["payload"]["text"])
 		self.press("tables:back")
 		self.assertEqual(self.telegram.call_args.kwargs["payload"]["text"], "Choose a table:")
+
+	def fail_telegram(self, failing_method, reason):
+		"""Make one Telegram method fail the way _call_telegram_api reports it."""
+		async def call(method, **_):
+			if method == failing_method:
+				raise HTTPException(status_code=502, detail=f"Telegram {method} failed: {reason}")
+			return {"ok": True}
+		self.telegram.side_effect = call
+
+	def sent_texts(self):
+		return [
+			call.kwargs["payload"]["text"] for call in self.telegram.call_args_list if call.args[0] == "sendMessage"
+		]
+
+	# press() checks for status 200. With any other status, Telegram holds back the user's next button presses.
+	def test_pressing_a_button_twice_does_not_block_the_next_press(self):
+		self.fail_telegram("editMessageText", "Bad Request: message is not modified: same content")
+		self.press("table:select:schedule")
+		self.press("tables:back")
+		self.assertEqual(self.sent_texts(), [])
+
+	def test_an_old_button_press_is_still_answered(self):
+		self.fail_telegram("answerCallbackQuery", "Bad Request: query is too old")
+		with patch.object(tele_main, "_send_telegram_photo") as send_photo, \
+				self.assertLogs("telegram.webhook", "WARNING"):
+			self.press("table:get:schedule")
+		send_photo.assert_called_once()
+
+	def test_a_failed_answer_is_reported_in_the_group(self):
+		for error in (httpx.ReadTimeout("slow"), HTTPException(status_code=502, detail="refused")):
+			self.telegram.reset_mock()
+			with patch.object(tele_main, "_send_telegram_photo", side_effect=error), \
+					self.assertLogs("telegram.webhook", "ERROR"):
+				self.press("table:get:schedule")
+			self.assertIn("Please try again", self.sent_texts()[0])
+
+	def test_a_failed_command_does_not_block_the_next_one(self):
+		self.fail_telegram("sendMessage", "Too Many Requests")
+		with self.assertLogs("telegram.webhook", "ERROR"):
+			self.ask("/tables")
 
 	def test_large_tables_are_sent_as_a_file(self):
 		response = httpx.Response(200, json={"ok": True})
