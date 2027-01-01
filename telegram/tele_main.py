@@ -3,7 +3,7 @@ import hmac
 import json
 import os
 import logging
-from typing import Any
+from typing import Any, Callable
 
 import httpx
 from dotenv import load_dotenv
@@ -12,13 +12,15 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from sheets.camp_data import CampData, SheetUnavailableError, load_camp_data
 from .camp_answers import answer_day, answer_event, answer_item, answer_missing, shorten
 from .model import TelegramCallbackQuery, TelegramMessage, TelegramUpdate
-from .table_image import draw_full_table, draw_missing, draw_table
+from .table_image import draw_day, draw_event, draw_full_table, draw_missing, draw_table
 
 load_dotenv()
 logger = logging.getLogger("telegram.webhook")
 TELEGRAM_TIMEOUT_SECONDS = 15.0
 # The most photos that Telegram accepts in one message.
 ALBUM_SIZE = 10
+# The longest text that Telegram accepts under a photo.
+CAPTION_LIMIT = 1024
 
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
@@ -110,11 +112,14 @@ async def _send_telegram_message(
 	chat_id: int,
 	text: str,
 	reply_markup: dict[str, Any] | None = None,
+	is_folded: bool = False,
 ) -> dict[str, Any]:
-	payload = {
+	payload: dict[str, Any] = {
 		"chat_id": chat_id,
 		"text": text,
 	}
+	if is_folded:
+		payload["entities"] = _folded(text)
 	if reply_markup is not None:
 		payload["reply_markup"] = reply_markup
 	return await _call_telegram_api("sendMessage", payload=payload)
@@ -382,8 +387,8 @@ def _help_text() -> str:
 		"/start - Welcome message\n"
 		"/help - Show this help menu\n\n"
 		"Camp Questions:\n"
-		"/day - Events on a day, for example /day 1\n"
-		"/event - Time, place and items of an activity or game, for example /event Dodge Ball\n"
+		"/day - Picture of the events on a day, for example /day 1\n"
+		"/event - Picture of the time, place and items of an activity or game, for example /event Dodge Ball\n"
 		"/item - Where an item comes from, its status and its uses, for example /item Rope\n"
 		"/missing - Items not obtained yet, by where to get them\n\n"
 		"Table Options:\n"
@@ -391,18 +396,34 @@ def _help_text() -> str:
 	)
 
 
-async def _send_telegram_images(chat_id: int, images: list[bytes], caption: str) -> None:
+def _telegram_length(text: str) -> int:
+	"""Count characters as Telegram does, in UTF-16 units of 2 bytes."""
+	return len(text.encode("utf-16-le")) // 2
+
+
+def _folded(text: str) -> list[dict[str, Any]]:
+	"""Return the formatting that shows only the first lines of text until the reader taps it."""
+	return [{"type": "expandable_blockquote", "offset": 0, "length": _telegram_length(text)}]
+
+
+async def _send_telegram_images(chat_id: int, images: list[bytes], caption: str, is_folded: bool = False) -> None:
 	"""Send images as photos, in albums of up to ALBUM_SIZE. The caption goes under the first album."""
+	entities = _folded(caption) if is_folded else None
 	for start in range(0, len(images), ALBUM_SIZE):
 		album = images[start : start + ALBUM_SIZE]
 		album_caption = caption if start == 0 else ""
 		if len(album) == 1:
-			await _upload_to_telegram("sendPhoto", chat_id, {"photo": ("table.png", album[0])}, {"caption": album_caption})
+			fields = {"caption": album_caption}
+			if entities and start == 0:
+				fields["caption_entities"] = json.dumps(entities)
+			await _upload_to_telegram("sendPhoto", chat_id, {"photo": ("table.png", album[0])}, fields)
 			continue
 
 		files = {f"page{number}": (f"page{number}.png", image) for number, image in enumerate(album, start=start + 1)}
-		media = [{"type": "photo", "media": f"attach://{name}"} for name in files]
+		media: list[dict[str, Any]] = [{"type": "photo", "media": f"attach://{name}"} for name in files]
 		media[0]["caption"] = album_caption
+		if entities and start == 0:
+			media[0]["caption_entities"] = entities
 		await _upload_to_telegram("sendMediaGroup", chat_id, files, {"media": json.dumps(media)})
 
 
@@ -481,6 +502,16 @@ def _missing_reply(data: CampData) -> Any:
 	return {"images": pages, "caption": _with_freshness_note("Items not obtained yet", data.is_current)} if pages else text
 
 
+def _picture_reply(draw: Callable[[CampData, str], list[bytes]], data: CampData, question: str, text: str) -> Any:
+	"""Answer with images and the same answer as text, or only in text if there is nothing to draw or drawing fails."""
+	try:
+		pages = draw(data, question)
+	except Exception:
+		logger.exception("Could not draw the answer")
+		return text
+	return {"images": pages, "text": text} if pages else text
+
+
 def _with_freshness_note(text: str, is_current: bool) -> str:
 	"""Warn the reader when the Google Sheet could not be loaded."""
 	if is_current:
@@ -502,13 +533,18 @@ def _camp_question_reply(text: str) -> Any:
 		return None
 
 	data = load_camp_data()
-	return shorten(_with_freshness_note(answer(data, rest[0].strip() if rest else ""), data.is_current))
+	question = rest[0].strip() if rest else ""
+	reply = shorten(_with_freshness_note(answer(data, question), data.is_current))
+	draw = {"/day": draw_day, "/event": draw_event}.get(name)
+	return _picture_reply(draw, data, question, reply) if draw else reply
 
 
 async def _send_bot_reply(chat_id: int, reply: Any) -> None:
-	"""Send a reply: text, text with buttons, or images with an optional file."""
+	"""Send a reply: text, text with buttons, images with their text, or images with an optional file."""
 	if not isinstance(reply, dict):
 		await _send_telegram_message(chat_id, str(reply))
+	elif "images" in reply and "text" in reply:
+		await _send_picture_answer(chat_id, reply["images"], reply["text"])
 	elif "images" in reply:
 		await _send_telegram_images(chat_id, reply["images"], reply["caption"])
 		if reply.get("file"):
@@ -517,6 +553,23 @@ async def _send_bot_reply(chat_id: int, reply: Any) -> None:
 			await _upload_to_telegram("sendDocument", chat_id, files, {"caption": reply["file_caption"]})
 	else:
 		await _send_telegram_message(chat_id, reply["text"], reply["reply_markup"])
+
+
+async def _send_picture_answer(chat_id: int, images: list[bytes], text: str) -> None:
+	"""
+	Send images with the same answer as folded text, which people can copy and search for.
+
+	If Telegram does not accept that, send only the text.
+	"""
+	try:
+		if _telegram_length(text) <= CAPTION_LIMIT:
+			await _send_telegram_images(chat_id, images, text, is_folded=True)
+		else:
+			await _send_telegram_images(chat_id, images, "")
+			await _send_telegram_message(chat_id, text, is_folded=True)
+	except (HTTPException, httpx.HTTPError):
+		logger.exception("Could not send the images")
+		await _send_telegram_message(chat_id, text)
 
 
 def _handle_text_command(text: str) -> Any:
