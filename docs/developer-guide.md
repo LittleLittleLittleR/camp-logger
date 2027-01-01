@@ -21,7 +21,7 @@ flowchart LR
     subgraph vercel["Vercel"]
         main["telegram/tele_main.py<br/>routes, access checks, replies"]
         answers["telegram/camp_answers.py<br/>text answers"]
-        images["telegram/table_image.py<br/>table images"]
+        images["telegram/table_image.py<br/>answers and tables as images"]
         data["sheets/camp_data.py<br/>one-minute cache"]
         reader["sheets/google_sheets.py<br/>read-only connection"]
         main --> answers
@@ -42,11 +42,16 @@ When someone sends `/day 1` in the group:
 3. `_handle_text_command` picks the command. It runs in a thread, so that a slow sheet does not hold up other requests.
 4. `load_camp_data` returns the cached copy of the sheet, or loads a new one.
 5. `answer_day` turns the data into text, and `shorten` cuts it to Telegram's limit of 4,096 characters.
-6. `_send_bot_reply` sends the reply to the group.
+6. `draw_day` draws the same events as an image.
+7. `_send_bot_reply` sends the reply to the group: the image, with the text folded under it.
+
+`/event` works the same way. The text and the image get their data from the same functions, `find_day` and `find_event`, so they always agree on what was asked for. If there is nothing to draw, such as when several names match, the answer is only text.
+
+Text of up to 1,024 characters, Telegram's limit, is the image's caption. Longer text follows as its own message. It is sent as an `expandable_blockquote`, which Telegram folds until the reader taps it. If drawing or sending the image fails, the bot sends the text without folding.
 
 `/tables` replies with buttons instead. Pressing one sends a callback query, which `_handle_callback_query` answers. `table_image.py` draws the chosen table with Pillow as pages of 1080 pixels wide, a size that Telegram does not need to shrink. Several pages are sent as an album. A table with more than one page is also sent as a PNG file with every column, because Telegram shrinks photos but not files. To protect memory and the group chat, there are limits: 20 pages, 1,000 characters or 25 lines in a cell, and 200 rows or 40 million pixels in the file. Longer cells end in "…", and the page number of a cut table ends in "+".
 
-`/missing` is drawn the same way. If drawing fails, it answers in text.
+`/missing` is drawn the same way, without the text. If drawing fails, it answers in text.
 
 ### Files
 
@@ -54,7 +59,7 @@ When someone sends `/day 1` in the group:
 |---|---|
 | `telegram/tele_main.py` | The app: routes, access checks, commands, buttons and calls to Telegram |
 | `telegram/camp_answers.py` | One function for each camp question, which turns data into text without using the network |
-| `telegram/table_image.py` | Draws the tables and the `/missing` list as images |
+| `telegram/table_image.py` | Draws the tables and the answers to `/day`, `/event` and `/missing` as images |
 | `telegram/fonts/` | The DejaVu Sans font and its licence. Servers may have no fonts installed, so the app brings its own. |
 | `telegram/model.py` | The parts of a Telegram update that the app uses |
 | `sheets/camp_data.py` | Which tabs are read (`CAMP_TABS`), the cache, and messages about sheet problems |
@@ -146,7 +151,7 @@ python -m unittest discover -s tests -t . -v
 python scripts/ci_smoke.py
 ```
 
-The tests fake Telegram and Google, so they need no settings or network. New tests of commands can extend `AppTestCase`: set `self.tabs` to made-up tables, and call `self.ask("/day 1")` to get the reply.
+The tests fake Telegram and Google, so they need no settings or network. New tests of commands can extend `AppTestCase`: set `self.tabs` to made-up tables, and call `self.ask("/day 1")` to get the text of the reply.
 
 [CI](../.github/workflows/ci.yml) runs on every pull request to `main` and every push to `main`. It installs the dependencies on Python 3.11, checks that they are compatible and that the code compiles, then runs the smoke check and the unit tests.
 
@@ -201,6 +206,7 @@ The cache is in memory, so each running copy of the app has its own, and a resta
 | The copy is older | The next question reloads the sheet. Questions that arrive at the same time wait for that one load. |
 | Google fails and there is an earlier copy | The app answers from that copy with a warning that it may be out of date, and tries Google again after 60 seconds. |
 | Google fails and there is no copy | The app replies with what to check, and tries Google again after 10 seconds. |
+| The image for `/day` or `/event` cannot be drawn or sent | The app logs the reason and sends the answer as text. |
 | Telegram refuses a reply, or an answer fails in another way | The app logs the reason and tries to tell the group that something went wrong. It still returns status 200, because Telegram holds back a user's next button presses after an error. |
 
 The details of a sheet problem go to the app's log. The reply holds only advice that is safe to show in the group. Each request to read the sheet or to call Telegram has a 15-second time limit.
@@ -211,8 +217,9 @@ For a new question about the camp, such as `/place Hall`:
 
 1. In `telegram/camp_answers.py`, write a function that takes the `CampData` and the text after the command, and returns a string. `data.records("schedule")` gives each row as a dictionary. Its keys are the column names in lower case with underscores, such as `get_from`. A column may be missing, so read it with `.get()`.
 2. In `telegram/tele_main.py`, import the function and add it to `answers` in `_camp_question_reply`. This also handles `/place@botname`, the cache warning and long answers.
-3. Add the command to `_help_text` in the same file, and to the command table in the README.
-4. Add tests to `tests/test_camp_answers.py`, and add the command to `test_help_lists_every_command`.
+3. To answer with an image too, write a function in `telegram/table_image.py` that returns PNG pages, as `draw_day` does, and add it to `draw` in `_camp_question_reply`.
+4. Add the command to `_help_text` in `telegram/tele_main.py`, and to the command table in the README.
+5. Add tests to `tests/test_camp_answers.py`, and add the command to `test_help_lists_every_command`.
 
 To read another tab, add its name in lower case to `CAMP_TABS` in `sheets/camp_data.py`, and say how to arrange it on a page in `TABLES` in `telegram/table_image.py`. Everyone in the group can then see the whole tab through `/tables`.
 

@@ -1,5 +1,6 @@
 """Tests for who may use the admin routes, plus the shared setup for tests that run the app."""
 import asyncio
+import json
 import os
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -60,9 +61,14 @@ class AppTestCase(unittest.TestCase):
 		self.assertEqual(response.status_code, 200)
 
 	def ask(self, text, chat=CHAT):
-		"""Send a bot command and return the text of the bot's reply."""
-		self.send_update(message={"text": text, "chat": {"id": chat}})
-		return self.telegram.call_args.kwargs["payload"]["text"]
+		"""Send a bot command and return the text of the bot's reply, which is the caption if it is a picture."""
+		self.telegram.reset_mock()
+		with patch.object(tele_main, "_upload_to_telegram") as upload:
+			self.send_update(message={"text": text, "chat": {"id": chat}})
+		if self.telegram.called:
+			return self.telegram.call_args.kwargs["payload"]["text"]
+		fields = upload.call_args.args[-1]
+		return fields["caption"] if "caption" in fields else json.loads(fields["media"])[0]["caption"]
 
 
 class AccessTests(AppTestCase):

@@ -11,28 +11,18 @@ The bot only reads the sheet. Nobody can change the camp's data through Telegram
 
 ## Ask the bot
 
-Send a command in the camp's Telegram group. For example, `/event Team Games` gets this reply:
+Send a command in the camp's Telegram group. For example, `/event Team Games` gets this picture:
 
-```
-Team Games
-When: Day 1, 2:00 PM to 4:00 PM
-Place: Field
-Notes: Bring water
-Items:
+<img src="docs/images/event-answer.png" width="400" alt="The bot's answer for Team Games: Day 1, 2:00 PM to 4:00 PM at the Field, with the items for Tug of War and Water Relay, their quantities, sources and status">
 
-Tug of War
-- Rope: 1 | Obtained
+Each item shows the quantity needed, where it comes from and its status.
 
-Water Relay
-- Bucket: 6 | Not obtained | Hardware shop
-```
-
-Each item line shows the quantity needed, the status and, if the item is still missing, where to get it.
+`/day` and `/event` also give the same answer as text, so that you can copy it or search for it. It is under the picture, or in the next message if it is long. Only its first lines show until you tap it. If the picture cannot be made or sent, you get only the text.
 
 | Command | What it shows |
 |---|---|
-| `/day 1` | The events on a day, in time order, with places |
-| `/event Team Games` | When and where an activity or game is, and the items it needs |
+| `/day 1` | A picture of the events on a day, in time order, with places |
+| `/event Team Games` | A picture of when and where an activity or game is, and the items it needs. A long one takes several pictures. |
 | `/item Rope` | How many there are, where to get it, its status, who it goes back to, and what uses it |
 | `/missing` | An image of the items not obtained yet, grouped by where to get them |
 | `/tables` | Buttons for viewing a whole table as images that fit a phone. A long table also comes as one large file for zooming in. |
